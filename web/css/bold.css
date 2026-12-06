@@ -575,6 +575,27 @@ svg { display: block; }
 .st-note b { color: var(--muted); font-weight: 600; }
 .st-empty { grid-column: 1 / -1; padding: 0.8em 0; color: var(--muted); }
 
+/* ---------- Radiators (Sonoff TRVZB): the pop-up from the Indoor tile ---------- */
+.rd-card { width: min(52em, 94vw); }
+.rd-rows { margin-top: 0.6em; }
+.rd-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; column-gap: 1.1em; padding: 0.55em 0; border-top: 1px solid var(--line); }
+.rd-row:first-child { border-top: 0; }
+.rd-row.busy { opacity: 0.6; }
+.rd-what { min-width: 0; }
+.rd-name { font-size: 1.1em; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rd-now { color: var(--muted); font-size: 0.9em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.rd-now .bad { color: var(--bad-ink); font-weight: 600; }
+.rd-set { display: flex; align-items: center; gap: 0.3em; }
+.rd-step { width: max(2.6em, 40px); height: max(2.6em, 40px); border: 0; border-radius: 50%; background: var(--card-2); color: var(--text); font: inherit; font-size: 1.3em; font-weight: 600; line-height: 1; cursor: pointer; }
+.rd-step:active { filter: brightness(1.25); }
+.rd-step:disabled, .rd-modes .fz-seg:disabled { opacity: 0.35; cursor: default; }
+.rd-target { min-width: 3.4em; text-align: center; font-size: 1.55em; font-weight: 650; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.rd-target.pending { color: var(--accent); }
+.rd-modes .fz-seg { min-height: 36px; padding: 0 0.7em; font-size: 0.85em; }
+@media (max-width: 640px) { .rd-row { grid-template-columns: minmax(0, 1fr) auto; row-gap: 0.35em; } .rd-modes { grid-column: 1 / -1; justify-self: start; } }
+.rd-now .heat { display: inline-flex; align-items: center; gap: 0.25em; vertical-align: top; color: var(--warm); font-weight: 600; }
+.rd-now .heat svg { width: 1em; height: 1em; flex: none; }
+
 /* ---------- When you use electricity: the clock button beside it, and its pop-up ---------- */
 .price .usage-btn {
   position: absolute; top: 0.35em; right: calc(0.4em + max(2.6em, 40px) + 6px); width: max(2.6em, 40px); height: max(2.6em, 40px);

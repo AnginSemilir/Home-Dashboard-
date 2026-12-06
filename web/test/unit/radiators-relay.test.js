@@ -1,0 +1,382 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// The radiators relay a user deploys on Cloudflare (relay/radiators-relay.js), run here against a fake eWeLink
+// and a fake KV store: signing as eWeLink documents, connecting, renewing the sign-in, what the panel and
+// Claude (MCP) can read and change, and what it refuses.
+import { test, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { makeRelay, sign, parseRadiator, pick, changeFor, describe } from '../../../relay/radiators-relay.js';
+
+const PANEL = 'https://anginsemilir.github.io';
+const RELAY = 'https://radiators-relay.example.workers.dev';
+const KEY = 'correct-horse-battery-staple-42';
+const DAY = 864e5;
+
+// eWeLink's records for a gateway and three TRVZBs (one on firmware 1.4+, which sends strings).
+const things = () => [
+  { itemType: 1, index: 1, itemData: { deviceid: '1000aaaa01', name: 'Zigbee Bridge Pro', online: true, extra: { uiid: 168 }, params: {} } },
+  { itemType: 1, index: 2, itemData: { deviceid: 'a4c138trv1', name: 'Living room', online: true, extra: { uiid: 7017 },
+    params: { workMode: '0', curTargetTemp: 210, manTargetTemp: 210, autoTargetTemp: 195, ecoTargetTemp: 70, workState: '1', temperature: '195', battery: 92 } } },
+  { itemType: 1, index: 3, itemData: { deviceid: 'a4c138trv2', name: 'Kitchen', online: true, extra: { uiid: 7017 },
+    params: { workMode: 2, curTargetTemp: 180, manTargetTemp: 200, autoTargetTemp: 180, ecoTargetTemp: 70, workState: 0, temperature: 188, battery: 15 } } },
+  { itemType: 1, index: 4, itemData: { deviceid: 'a4c138trv3', name: 'Dining room', online: false, extra: { uiid: 7017 },
+    params: { workMode: '1', curTargetTemp: 70, manTargetTemp: 200, autoTargetTemp: 180, ecoTargetTemp: 70, workState: '0', temperature: '171' } } },
+];
+
+let kv, sent, answers, env, relay;
+const fakeKv = () => {
+  const m = new Map();
+  return { m, async get(k, type) { const v = m.get(k); return v == null ? null : type === 'json' ? JSON.parse(v) : v; }, async put(k, v) { m.set(k, v); } };
+};
+const tokens = (over = {}) => ({ at: 'at-1', rt: 'rt-1', atExpires: Date.now() + 20 * DAY, rtExpires: Date.now() + 50 * DAY, region: 'eu', renewed: Date.now() - DAY, ...over });
+
+beforeEach(() => {
+  kv = fakeKv();
+  env = { EWELINK_APP_ID: 'APPID123', EWELINK_APP_SECRET: 'app-secret-xyz', ACCESS_KEY: KEY, TOKENS: kv };
+  relay = makeRelay();
+  sent = [];
+  answers = {}; // path → (call) => body (or a Response)
+  globalThis.fetch = async (url, opts = {}) => {
+    const u = new URL(String(url));
+    const call = { url: u, method: opts.method || 'GET', headers: opts.headers || {}, body: opts.body };
+    sent.push(call);
+    const fn = answers[u.pathname] || ({ '/v2/device/thing': () => ({ error: 0, msg: '', data: { thingList: things(), total: 4 } }), '/v2/device/thing/status': () => ({ error: 0, msg: '', data: {} }) })[u.pathname];
+    if (!fn) throw new Error(`unexpected call to ${u}`);
+    const out = await fn(call);
+    return out instanceof Response ? out : new Response(JSON.stringify(out), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+});
+
+const ask = (path, { method = 'GET', headers = {}, body, origin = PANEL, key = KEY } = {}) => relay.fetch(new Request(`${RELAY}${path}`, {
+  method, body: body == null ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
+  headers: { ...(origin ? { Origin: origin } : {}), ...(key ? { 'X-Access-Key': key } : {}), ...(body != null ? { 'Content-Type': 'application/json' } : {}), ...headers },
+}), env);
+const mcp = (body, key = KEY) => relay.fetch(new Request(`${RELAY}/mcp/${key}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' }, body: JSON.stringify(body) }), env);
+const toEwelink = () => sent.filter((c) => c.url.host.endsWith('coolkit.cc'));
+
+test('signatures match the worked examples in eWeLink\'s own documentation', async () => {
+  assert.equal(await sign('abc', 'ABC_123'), 'v1+mfNY2ukxswM8sZOTg99srZsVnUVv9DGXeav1096M=');
+  assert.equal(await sign('OdPuCZ4PkPPi0rVKRVcGmll2NM6vVk0c', JSON.stringify({ email: '1234@gmail.com', password: '12345678', countryCode: '+1' })), 'ttZ/gluzqrafvGonjMD20p4//arW6KoZKbo1SOMEzCA=');
+});
+
+test('a TRVZB record becomes plain numbers, whether the firmware sends strings or numbers', () => {
+  const [liv, kit, din] = things().slice(1).map((t) => parseRadiator(t.itemData));
+  assert.deepEqual(liv, { id: 'a4c138trv1', name: 'Living room', online: true, tempC: 19.5, targetC: 21, mode: 'manual', heating: true, battery: 92, manualC: 21, scheduleC: 19.5, offC: 7 });
+  assert.equal(kit.mode, 'schedule');
+  assert.equal(kit.tempC, 18.8);
+  assert.equal(kit.heating, false);
+  assert.equal(din.mode, 'off');
+  assert.equal(din.battery, null);
+  assert.equal(din.online, false);
+  // No curTargetTemp (older firmware): the target for the mode it's in.
+  assert.equal(parseRadiator({ deviceid: 'x', params: { workMode: '2', autoTargetTemp: 185 } }).targetC, 18.5);
+  assert.match(describe(liv), /^Living room: 19\.5°C now, target 21°C \(manual: not following its schedule\), valve open, heating, battery 92%$/);
+  assert.match(describe(din), /off \(only keeps the room above 7°C\).*OFFLINE/);
+});
+
+test('which radiator: exact names and IDs, a unique part of a name, "all", and clear refusals', () => {
+  const list = things().slice(1).map((t) => parseRadiator(t.itemData));
+  assert.deepEqual(pick(list, 'kitchen').map((r) => r.name), ['Kitchen']);
+  assert.deepEqual(pick(list, 'A4C138TRV1').map((r) => r.name), ['Living room']);
+  assert.deepEqual(pick(list, 'living').map((r) => r.name), ['Living room']);
+  assert.equal(pick(list, 'all').length, 3);
+  assert.throws(() => pick(list, 'room'), /could be Living room or Dining room/);
+  assert.throws(() => pick(list, 'bathroom'), /no radiator called "bathroom". The radiators are: Living room, Kitchen, Dining room/);
+  assert.throws(() => pick(list, ''), /Say which radiator/);
+});
+
+test('a temperature always means manual mode, in half degrees, within 4–35°C; or a mode on its own', () => {
+  assert.deepEqual(changeFor({ temperature: 21.4 }), { c: 21.5, params: { workMode: '0', manTargetTemp: 215 } });
+  assert.deepEqual(changeFor({ temperature: '18' }), { c: 18, params: { workMode: '0', manTargetTemp: 180 } });
+  assert.deepEqual(changeFor({ mode: 'schedule' }), { params: { workMode: '2' } });
+  assert.deepEqual(changeFor({ mode: 'off' }), { params: { workMode: '1' } });
+  assert.throws(() => changeFor({ temperature: 40 }), /from 4 to 35/);
+  assert.throws(() => changeFor({ temperature: 'warm' }), /from 4 to 35/);
+  assert.throws(() => changeFor({ temperature: 20, mode: 'schedule' }), /manual mode/);
+  assert.throws(() => changeFor({ mode: 'boost' }), /schedule, manual or off/);
+  assert.throws(() => changeFor({}), /schedule, manual or off/);
+});
+
+test('Connect eWeLink: only with the key, to eWeLink\'s page, signed as documented, coming back here', async () => {
+  assert.equal((await ask('/login?key=wrong', { origin: null, key: null })).status, 404);
+  const r = await ask(`/login?key=${KEY}`, { origin: null, key: null });
+  assert.equal(r.status, 302);
+  const loc = r.headers.get('location');
+  assert.ok(loc.startsWith('https://c2ccdn.coolkit.cc/oauth/index.html?'));
+  const q = Object.fromEntries(loc.split('?')[1].split('&').map((kv) => [kv.slice(0, kv.indexOf('=')), kv.slice(kv.indexOf('=') + 1)]));
+  assert.equal(q.clientId, 'APPID123');
+  assert.equal(q.redirectUrl, `${RELAY}/callback`);
+  assert.equal(q.grantType, 'authorization_code');
+  assert.equal(q.showQRCode, 'false');
+  assert.match(q.nonce, /^[A-Za-z0-9]{8}$/);
+  assert.match(q.seq, /^\d{13}$/);
+  assert.equal(q.authorization, await sign('app-secret-xyz', `APPID123_${q.seq}`));
+  assert.doesNotMatch(q.authorization, /[+/]/, 'no characters a page could read differently');
+  assert.match(q.state, /^\d{13}\.[A-Za-z0-9]{24}$/);
+  assert.equal(toEwelink().length, 0);
+});
+
+test('the way back from eWeLink: a forged or stale return is refused; a real one is exchanged, kept and shows the radiators', async () => {
+  let r = await ask('/callback?code=c-1&region=eu&state=1700000000000.AAAAAAAAAAAAAAAAAAAAAAAA', { origin: null, key: null });
+  assert.equal(r.status, 400);
+  assert.match(await r.text(), /expired/);
+  assert.equal(toEwelink().length, 0);
+
+  const loc = (await ask(`/login?key=${KEY}`, { origin: null, key: null })).headers.get('location');
+  const state = loc.match(/state=([^&]+)/)[1];
+  answers['/v2/user/oauth/token'] = () => ({ error: 0, msg: '', data: { accessToken: 'at-new', atExpiredTime: Date.now() + 30 * DAY, refreshToken: 'rt-new', rtExpiredTime: Date.now() + 60 * DAY } });
+  r = await ask(`/callback?code=c-1&region=eu&state=${state}`, { origin: null, key: null });
+  assert.equal(r.status, 200);
+  const html = await r.text();
+  assert.match(html, /Connected to eWeLink/);
+  assert.match(html, /Found 3 radiators/);
+  assert.match(html, /Living room/);
+  assert.doesNotMatch(html, /Zigbee Bridge Pro/, 'only radiators are listed');
+
+  const [exchange, list] = toEwelink();
+  assert.equal(exchange.url.href, 'https://eu-apia.coolkit.cc/v2/user/oauth/token');
+  assert.equal(exchange.method, 'POST');
+  assert.deepEqual(JSON.parse(exchange.body), { code: 'c-1', redirectUrl: `${RELAY}/callback`, grantType: 'authorization_code' });
+  assert.equal(exchange.headers['X-CK-Appid'], 'APPID123');
+  assert.equal(exchange.headers.Authorization, `Sign ${await sign('app-secret-xyz', exchange.body)}`);
+  assert.equal(list.headers.Authorization, 'Bearer at-new');
+  const saved = JSON.parse(kv.m.get('ewelink'));
+  assert.deepEqual([saved.at, saved.rt, saved.region], ['at-new', 'rt-new', 'eu']);
+
+  // A made-up region never becomes an address to call.
+  r = await ask(`/callback?code=c-2&region=evil.example%2F&state=${state}`, { origin: null, key: null });
+  assert.equal(r.status, 400);
+});
+
+test('the setup page needs the key, says what is missing, and gives the addresses for eWeLink, the panel and Claude', async () => {
+  assert.equal((await ask('/setup?key=nope', { origin: null, key: null })).status, 404);
+  let html = await (await ask(`/setup?key=${KEY}`, { origin: null, key: null })).text();
+  assert.match(html, /not connected yet/);
+  assert.match(html, new RegExp(`${RELAY}/callback`));
+  assert.match(html, new RegExp(`${RELAY}/mcp/${KEY}`));
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  html = await (await ask(`/setup?key=${KEY}`, { origin: null, key: null })).text();
+  assert.match(html, /connected<\/b><\/span> \(region eu\)/);
+  assert.match(html, /Kitchen/);
+
+  delete env.EWELINK_APP_SECRET; delete env.TOKENS;
+  html = await (await ask('/setup', { origin: null, key: null })).text();
+  assert.match(html, /Missing: <code>EWELINK_APP_SECRET<\/code>, <code>TOKENS \(KV namespace binding\)<\/code>/);
+  const r = await ask('/radiators');
+  assert.equal(r.status, 503);
+  assert.match((await r.json()).error, /isn't set up yet/);
+});
+
+test('the panel: its page only, with the key; the radiators come back in plain terms, and eWeLink is asked once per 30 s', async () => {
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  const pre = await ask('/radiators', { method: 'OPTIONS', key: null });
+  assert.equal(pre.status, 204);
+  assert.equal(pre.headers.get('access-control-allow-origin'), PANEL);
+  assert.match(pre.headers.get('access-control-allow-headers'), /x-access-key/);
+  assert.equal((await ask('/radiators', { origin: 'https://evil.example' })).status, 403);
+  const refused = await ask('/radiators', { key: 'guess' });
+  assert.equal(refused.status, 401);
+  assert.equal(refused.headers.get('access-control-allow-origin'), PANEL, 'the panel can read why');
+  assert.equal(toEwelink().length, 0);
+
+  const r = await ask('/radiators');
+  assert.equal(r.status, 200);
+  const body = await r.json();
+  assert.deepEqual(body.radiators.map((x) => x.name), ['Dining room', 'Kitchen', 'Living room']);
+  assert.equal(body.radiators[2].tempC, 19.5);
+  const [list] = toEwelink();
+  assert.equal(list.url.origin + list.url.pathname, 'https://eu-apia.coolkit.cc/v2/device/thing');
+  assert.equal(list.headers.Authorization, 'Bearer at-1');
+  assert.equal(list.headers['X-CK-Appid'], 'APPID123');
+  await ask('/radiators');
+  assert.equal(toEwelink().length, 1, 'the second look used the first answer');
+  await ask('/radiators?fresh');
+  assert.equal(toEwelink().length, 2, '…unless the panel asks for a fresh one');
+});
+
+test('the panel changes a radiator: a temperature (manual), a mode, or all of them one at a time', async () => {
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  let r = await ask('/radiators', { method: 'POST', body: { radiator: 'a4c138trv2', temperature: 21.4 } });
+  assert.equal(r.status, 200);
+  let body = await r.json();
+  assert.deepEqual(body.done, ['Kitchen']);
+  const set = toEwelink().find((c) => c.method === 'POST');
+  assert.equal(set.url.href, 'https://eu-apia.coolkit.cc/v2/device/thing/status');
+  assert.deepEqual(JSON.parse(set.body), { type: 1, id: 'a4c138trv2', params: { workMode: '0', manTargetTemp: 215 } });
+  const kitchen = body.radiators.find((x) => x.name === 'Kitchen');
+  assert.deepEqual([kitchen.mode, kitchen.targetC], ['manual', 21.5], 'the answer shows the change straight away');
+
+  r = await ask('/radiators', { method: 'POST', body: { radiator: 'Kitchen', mode: 'schedule' } });
+  body = await r.json();
+  assert.deepEqual(JSON.parse(toEwelink().filter((c) => c.method === 'POST')[1].body).params, { workMode: '2' });
+  assert.deepEqual([body.radiators.find((x) => x.name === 'Kitchen').mode, body.radiators.find((x) => x.name === 'Kitchen').targetC], ['schedule', 18]);
+
+  const before = toEwelink().length;
+  const t0 = Date.now();
+  r = await ask('/radiators', { method: 'POST', body: { radiator: 'all', mode: 'off' } });
+  const sets = toEwelink().slice(before).filter((c) => c.method === 'POST');
+  assert.deepEqual(sets.map((c) => JSON.parse(c.body).id), ['a4c138trv3', 'a4c138trv2', 'a4c138trv1']);
+  assert.ok(Date.now() - t0 >= 1100, 'eWeLink asks for half a second between calls');
+
+  r = await ask('/radiators', { method: 'POST', body: { radiator: 'bathroom', temperature: 20 } });
+  assert.equal(r.status, 404);
+  assert.match((await r.json()).error, /The radiators are: Dining room, Kitchen, Living room/);
+  r = await ask('/radiators', { method: 'POST', body: 'not json' });
+  assert.equal(r.status, 400);
+});
+
+test('eWeLink\'s errors reach the panel as words: offline, the monthly limit, and a change nobody took', async () => {
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  answers['/v2/device/thing/status'] = () => ({ error: 4002, msg: 'device control fail', data: {} });
+  let r = await ask('/radiators', { method: 'POST', body: { radiator: 'Kitchen', temperature: 20 } });
+  assert.equal(r.status, 502);
+  assert.match((await r.json()).error, /didn't take the change.*online in the eWeLink app/);
+
+  relay = makeRelay();
+  answers['/v2/device/thing'] = () => new Response('Forbidden', { status: 403 });
+  r = await ask('/radiators');
+  assert.equal(r.status, 429);
+  assert.match((await r.json()).error, /50,000 calls for this month/);
+});
+
+test('the sign-in renews itself: a week before it runs out, when eWeLink says it expired, and from the daily trigger', async () => {
+  // Under a week left: renewed first (signed, as eWeLink asks), then used.
+  await kv.put('ewelink', JSON.stringify(tokens({ atExpires: Date.now() + 2 * DAY })));
+  let renewals = 0;
+  answers['/v2/user/refresh'] = (c) => { renewals++; assert.deepEqual(JSON.parse(c.body), { rt: renewals === 1 ? 'rt-1' : `rt-r${renewals - 1}` }); return { error: 0, msg: '', data: { at: `at-r${renewals}`, rt: `rt-r${renewals}` } }; };
+  await ask('/radiators');
+  const refresh = toEwelink()[0];
+  assert.equal(refresh.url.href, 'https://eu-apia.coolkit.cc/v2/user/refresh');
+  assert.equal(refresh.headers.Authorization, `Sign ${await sign('app-secret-xyz', refresh.body)}`);
+  assert.equal(toEwelink()[1].headers.Authorization, 'Bearer at-r1');
+  let saved = JSON.parse(kv.m.get('ewelink'));
+  assert.equal(saved.rt, 'rt-r1');
+  assert.ok(saved.atExpires > Date.now() + 29 * DAY && saved.rtExpires > Date.now() + 59 * DAY);
+
+  // eWeLink says the token is no longer valid (signed in elsewhere): renew once and try again.
+  relay = makeRelay();
+  let first = true;
+  answers['/v2/device/thing'] = () => (first ? (first = false, { error: 401, msg: 'token invalid', data: {} }) : { error: 0, msg: '', data: { thingList: things(), total: 4 } });
+  assert.equal((await ask('/radiators')).status, 200);
+  assert.equal(renewals, 2);
+
+  // The daily trigger renews only when it's due.
+  await relay.scheduled({}, env, { waitUntil() {} });
+  assert.equal(renewals, 2);
+  await kv.put('ewelink', JSON.stringify(tokens({ atExpires: Date.now() + DAY, rt: 'rt-r2' })));
+  await relay.scheduled({}, env, { waitUntil() {} });
+  assert.equal(renewals, 3);
+
+  // The trigger goes a day sooner than a request would (so it's nearly always the one that renews).
+  await kv.put('ewelink', JSON.stringify(tokens({ atExpires: Date.now() + 7.5 * DAY, rt: 'rt-r3' })));
+  await relay.scheduled({}, env, { waitUntil() {} });
+  assert.equal(renewals, 4);
+
+  // Two renewals at once: the one that loses (its token already used) takes the winner's.
+  relay = makeRelay();
+  await kv.put('ewelink', JSON.stringify(tokens({ atExpires: Date.now() + DAY, rt: 'rt-old' })));
+  answers['/v2/user/refresh'] = async () => {
+    await kv.put('ewelink', JSON.stringify(tokens({ at: 'at-winner', rt: 'rt-winner' }))); // the other request got there first
+    return { error: 401, msg: 'refresh token invalid', data: {} };
+  };
+  assert.equal((await ask('/radiators')).status, 200);
+  assert.equal(sent.at(-1).headers.Authorization, 'Bearer at-winner');
+
+  // Left alone for 60 days: it says how to connect again.
+  await kv.put('ewelink', JSON.stringify(tokens({ atExpires: Date.now() - DAY, rtExpires: Date.now() - 1 })));
+  const r = await ask('/radiators?fresh');
+  assert.equal(r.status, 503);
+  assert.match((await r.json()).error, /ran out.*Connect eWeLink again/);
+  saved = JSON.parse(kv.m.get('ewelink'));
+  assert.equal(saved.rt, 'rt-1', 'nothing was overwritten');
+
+  // Not set up yet: the browser's pre-check still passes, so the panel can read why.
+  delete env.ACCESS_KEY;
+  assert.equal((await ask('/radiators', { method: 'OPTIONS', key: null })).status, 204);
+  assert.equal((await ask('/radiators')).status, 503);
+});
+
+test('not connected yet: the panel and Claude are told how to connect', async () => {
+  const r = await ask('/radiators');
+  assert.equal(r.status, 503);
+  assert.match((await r.json()).error, /Not connected to eWeLink yet/);
+  const m = await (await mcp({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_radiators', arguments: {} } })).json();
+  assert.equal(m.result.isError, true);
+  assert.match(m.result.content[0].text, /Not connected to eWeLink yet/);
+});
+
+test('Claude (MCP): only at the secret address; initialize, the three tools, and notifications', async () => {
+  assert.equal((await mcp({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }, 'wrong-key')).status, 404);
+  assert.equal((await relay.fetch(new Request(`${RELAY}/mcp/${KEY}`), env)).status, 405, 'no event stream on GET');
+  assert.equal((await relay.fetch(new Request(`${RELAY}/mcp/%E0%A4%A`, { method: 'POST', body: '{}' }), env)).status, 404);
+
+  let r = await mcp({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-ai', version: '0.1.0' } } });
+  assert.equal(r.status, 200);
+  assert.match(r.headers.get('content-type'), /application\/json/);
+  const init = await r.json();
+  assert.equal(init.id, 1);
+  assert.equal(init.result.protocolVersion, '2025-06-18');
+  assert.deepEqual(init.result.capabilities, { tools: { listChanged: false } });
+  assert.equal(init.result.serverInfo.name, 'home-radiators');
+  assert.match(init.result.instructions, /manual mode/);
+  const odd = await (await mcp({ jsonrpc: '2.0', id: 2, method: 'initialize', params: { protocolVersion: '1999-01-01' } })).json();
+  assert.equal(odd.result.protocolVersion, '2025-06-18', 'a version it doesn\'t know gets one it does');
+
+  r = await mcp({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  assert.equal(r.status, 202);
+  assert.equal(await r.text(), '');
+
+  const tools = (await (await mcp({ jsonrpc: '2.0', id: 3, method: 'tools/list' })).json()).result.tools;
+  assert.deepEqual(tools.map((t) => t.name), ['list_radiators', 'set_radiator_temperature', 'set_radiator_mode']);
+  for (const t of tools) assert.equal(t.inputSchema.type, 'object');
+  assert.equal(tools[0].annotations.readOnlyHint, true);
+  assert.deepEqual(tools[2].inputSchema.properties.mode.enum, ['schedule', 'manual', 'off']);
+
+  assert.deepEqual((await (await mcp({ jsonrpc: '2.0', id: 4, method: 'ping' })).json()).result, {});
+  assert.equal((await (await mcp({ jsonrpc: '2.0', id: 5, method: 'resources/list' })).json()).error.code, -32601);
+  assert.equal((await (await mcp({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'boil_kettle' } })).json()).error.code, -32602);
+  assert.equal((await relay.fetch(new Request(`${RELAY}/mcp/${KEY}`, { method: 'POST', body: '{nope' }), env)).status, 400);
+  assert.equal(toEwelink().length, 0);
+});
+
+test('Claude (MCP): list, set a temperature, set a mode, and helpful refusals', async () => {
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  const callTool = async (name, args) => (await (await mcp({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name, arguments: args } })).json()).result;
+
+  let res = await callTool('list_radiators', {});
+  assert.equal(res.isError, false);
+  assert.deepEqual(res.content[0].text.split('\n').map((l) => l.split(':')[0]), ['Dining room', 'Kitchen', 'Living room']);
+  assert.match(res.content[0].text, /Kitchen: 18\.8°C now, target 18°C \(following its schedule\), not heating, battery 15%/);
+
+  res = await callTool('set_radiator_temperature', { radiator: 'living', temperature: 22 });
+  assert.equal(res.isError, false);
+  assert.match(res.content[0].text, /^Set Living room to 22°C \(manual mode/);
+  assert.deepEqual(JSON.parse(toEwelink().find((c) => c.method === 'POST').body), { type: 1, id: 'a4c138trv1', params: { workMode: '0', manTargetTemp: 220 } });
+
+  res = await callTool('set_radiator_mode', { radiator: 'Living room', mode: 'schedule' });
+  assert.match(res.content[0].text, /^Set Living room back on its schedule\.$/);
+
+  res = await callTool('set_radiator_temperature', { radiator: 'room', temperature: 20 });
+  assert.equal(res.isError, true);
+  assert.match(res.content[0].text, /could be Dining room or Living room\. Which one\?/);
+  res = await callTool('set_radiator_temperature', { radiator: 'Kitchen', temperature: 60 });
+  assert.equal(res.isError, true);
+  assert.match(res.content[0].text, /from 4 to 35/);
+
+  // One of several fails: the others still change, and the answer says which didn't.
+  answers['/v2/device/thing/status'] = (c) => (JSON.parse(c.body).id === 'a4c138trv3' ? { error: 30022, msg: 'offline', data: {} } : { error: 0, msg: '', data: {} });
+  res = await callTool('set_radiator_temperature', { radiator: 'all', temperature: 17 });
+  assert.equal(res.isError, false);
+  assert.match(res.content[0].text, /^Set Kitchen, Living room to 17°C/);
+  assert.match(res.content[0].text, /Dining room: not changed\. The radiator is offline/);
+});
+
+test('nothing else is answered', async () => {
+  for (const [method, path] of [['GET', '/radiators/extra'], ['POST', '/setup'], ['GET', '/mcp'], ['GET', '/v2/device/thing'], ['DELETE', '/radiators']]) {
+    const r = await relay.fetch(new Request(`${RELAY}${path}`, { method, headers: { 'X-Access-Key': KEY } }), env);
+    assert.ok([404, 405, 503].includes(r.status), `${method} ${path} → ${r.status}`);
+  }
+  const home = await relay.fetch(new Request(`${RELAY}/`), env);
+  assert.equal(home.status, 200);
+  assert.doesNotMatch(await home.text(), new RegExp(KEY), 'the front page never shows the key');
+  assert.equal(toEwelink().length, 0);
+});

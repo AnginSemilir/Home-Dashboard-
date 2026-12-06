@@ -1,0 +1,104 @@
+# Radiators: Sonoff TRVZB valves, on the panel and in Claude
+
+If your radiators have **Sonoff TRVZB** smart valves in the **eWeLink** app, the panel can show every room's temperature and change it. **Claude** can too: you can ask "which rooms are cold?" or "set the living room to 21". Both go through a small relay of your own on Cloudflare's free plan. Nothing at home has to stay switched on.
+
+It costs nothing. eWeLink charges for its own website, its IFTTT link and its AI connector, but its **developer app** for individuals is free. That's what the relay signs in with.
+
+The research behind this, with sources, is in [research/2026-12-06-ewelink-trvzb.md](research/2026-12-06-ewelink-trvzb.md).
+
+## What you see
+
+- **The Indoor tile** keeps showing your Nest thermostat, and adds how many radiators are heating (*Heating · 2/5 rads on*). Without a Nest, the tile is called **Radiators** and shows the coolest to the warmest room (*17–20°*).
+- **Tap the tile** for the radiators, one row each:
+  - the room's temperature now, a flame while the valve is open, and warnings for a **low battery** or a radiator that's **offline**;
+  - **− and +** change the target by half a degree. Tap as many times as you like: the change is sent 1.5 seconds after the last tap;
+  - **Schedule / Manual / Off**: *Schedule* follows the schedule you set in the eWeLink app, *Manual* holds the temperature you chose, and *Off* only stops the room getting very cold (the valve's frost temperature, usually 7°).
+- **Changing a temperature puts that radiator on Manual**, so it stops following its schedule. Tap **Schedule** to put it back. Claude does the same and says so.
+
+The panel checks the radiators every 5 minutes (every 15 at night), and again each time you open them. A radiator only warms up when the boiler is heating.
+
+## Set up (about 30 minutes, plus a wait of 1–2 working days)
+
+You'll need the eWeLink account your radiators are in, and a free Cloudflare account. Cloudflare's menus sometimes get renamed. If a name below doesn't match, look for the nearest equivalent.
+
+### 1. Become an eWeLink developer (then wait)
+
+1. Go to <https://dev.ewelink.cc> and log in with **the same eWeLink account your radiators are in**.
+2. **Apply now** → **Individual developer** → fill in the form and submit.
+3. eWeLink checks it and emails you, usually within **1–2 working days**. Do step 2 while you wait.
+
+### 2. Create the relay on Cloudflare
+
+1. Sign up at <https://dash.cloudflare.com/sign-up> (the free plan), or log in. If you made the Fuse relay, use the same account.
+2. **Workers & Pages → Create → Create Worker**. Name it `radiators-relay` → **Deploy** → **Edit code**.
+3. Open [relay/radiators-relay.js](../relay/radiators-relay.js) on GitHub and press **Copy raw file** (the two squares, top right). In Cloudflare's editor, select everything, paste, then **Deploy**.
+4. Note the worker's address, like `https://radiators-relay.yourname.workers.dev`.
+5. **Somewhere to keep the sign-in:** **Storage & Databases → KV → Create**. Name it `radiators` → **Create**. Then go back to the worker → **Settings → Bindings → Add → KV namespace**. Set the variable name to `TOKENS` and the namespace to `radiators` → **Add** (or **Deploy**).
+6. **A daily check-up:** worker → **Settings → Trigger events → Add → Cron triggers**. Enter `17 4 * * *` (every day at 04:17 UTC) → **Add**. This keeps the eWeLink sign-in fresh even if nothing uses the radiators for weeks.
+
+### 3. Create your eWeLink app and give the relay its secrets
+
+1. Once eWeLink has approved you, go to the **Console** at <https://dev.ewelink.cc> → **Create**. Give the app any name (for example *Home panel*). For **Redirect URL**, enter your worker's address followed by `/callback`, exactly, like `https://radiators-relay.yourname.workers.dev/callback`. Save.
+2. Open the app and copy its **APPID** and **APP SECRET**.
+3. **An access key**, a long password that only the panel and Claude will know: on the panel, ⚙ → **Radiators** → **Generate a new key**, and copy it. (Any 32 or more letters and digits will do.)
+4. On Cloudflare: worker → **Settings → Variables and Secrets → Add**. Add three, each with the type **Secret** (not *Text*, which can be read back):
+   - `EWELINK_APP_ID`: the APPID
+   - `EWELINK_APP_SECRET`: the APP SECRET
+   - `ACCESS_KEY`: your access key
+
+   Then **Deploy**.
+
+### 4. Connect eWeLink
+
+1. In a browser, open your worker's address followed by `/setup?key=` and your access key, like `https://radiators-relay.yourname.workers.dev/setup?key=YOURKEY`. If it lists something as missing, go back to step 2 or 3.
+2. Press **Connect eWeLink** and log in to eWeLink with your usual app account.
+3. You come back to a page that says **Connected to eWeLink** and lists your radiators. If it says **No radiators found**, see *Troubleshooting* below.
+
+That page is also where to come back to later: it shows whether the sign-in is working, and gives you the addresses for the next two steps.
+
+### 5. The panel
+
+⚙ → **Radiators (optional)** → **Relay address**: the worker's address (without `/setup`). **Access key**: your key. → **Test**. It should list your radiators with their temperatures. Then **Save & close**. The checklist shows **✓ Radiators**.
+
+Like the Fuse relay, nothing needs changing in the repository: the panel already allows any `https://….workers.dev` address. (A relay on your own domain would need adding to `connect-src` in `web/index.html`.)
+
+### 6. Claude
+
+1. In Claude (on the web, or in the Claude app): **Customize → Connectors → Add custom connector**.
+2. **Name**: *Home radiators*. **URL**: your worker's address followed by `/mcp/` and your access key, like `https://radiators-relay.yourname.workers.dev/mcp/YOURKEY`. The setup page shows it ready to copy. Leave the OAuth settings empty.
+3. **Add**, then turn it on in a chat. Try *"What are my radiators at?"* or *"Put the kitchen back on its schedule"*.
+
+Claude gets three tools:
+
+- **list_radiators**: the temperatures, targets, modes and batteries;
+- **set_radiator_temperature**: a temperature for one radiator or all of them, which puts them on Manual;
+- **set_radiator_mode**: *schedule*, *manual* or *off*.
+
+Claude normally asks before it uses a connector's tool, and you can change that in its settings. On Claude's free plan you can add one custom connector.
+
+## Limits and upkeep
+
+- **50,000 calls a month.** That's the limit for eWeLink's free developer app. The relay reuses each answer for 30 seconds, and the panel checks every 5 minutes, which comes to about 9,000 calls a month. Asking Claude adds a few each time. If the limit runs out, the panel and Claude say so until the next month starts.
+- **The sign-in renews itself.** eWeLink's sign-in lasts 30 days and the relay renews it a week before it ends. The daily trigger does this even when nothing has used it. If it ever lapses (for example the trigger was removed and nothing used it for 60 days), the panel says so. Open the setup page and press **Connect eWeLink** again.
+- **The eWeLink app lasts a year.** eWeLink says an app made with a personal developer account is valid for one year and doesn't renew by itself. Put a reminder in your calendar. When it runs out, check the app in eWeLink's console, or make a new one with the same Redirect URL. Then update `EWELINK_APP_ID` and `EWELINK_APP_SECRET` and press **Connect eWeLink** again.
+
+## Keeping it private
+
+- **The access key is the only thing between the internet and your radiators.** It's in Claude's connector address, so treat that address like a password. Don't paste it anywhere public or show it in a screenshot. To change the key, generate a new one, update `ACCESS_KEY` on Cloudflare, the panel's Settings and Claude's connector.
+- **The relay keeps only the eWeLink sign-in** (in the KV namespace), and passes only what the panel and Claude need: the radiators' readings and the changes you make. It can't see or change any other device on your eWeLink account, and it never sees your eWeLink password, which you type into eWeLink's own page.
+- `/radiators` only answers your panel's page **and** needs the key. The setup page and Claude's address need the key. Everything else gets *Not found*.
+- **To switch it all off**, delete the worker on Cloudflare (or delete the app in eWeLink's console).
+
+## Troubleshooting
+
+| What you see | What to do |
+|---|---|
+| **No radiators found** on the setup page | The page lists what eWeLink *did* send. eWeLink gives free developer apps only some brands and device types. If your radiators aren't in the list at all, the free app isn't allowed to see TRVZBs. Nothing in the relay can change that: eWeLink would have to (ask them at bd@coolkit.cn). If they're listed under another type number, tell Claude: the relay may just need to recognise that type. |
+| eWeLink's login page says the signature or parameters are wrong | Check that `EWELINK_APP_ID` and `EWELINK_APP_SECRET` are exactly as shown in eWeLink's console, with no spaces. |
+| **That sign-in link has expired** | Start again from the setup page (the link lasts 15 minutes, and eWeLink's code 30 seconds). |
+| **Couldn't connect eWeLink … redirect** | The Redirect URL in your eWeLink app must be exactly your worker's address followed by `/callback`. |
+| **The relay refused the access key** | The key in ⚙ → Radiators must be exactly the relay's `ACCESS_KEY`. |
+| **Not connected to eWeLink yet** | Do step 4. |
+| **50,000 calls for this month** | Wait for the next month. If it keeps happening, tell Claude, and it can make the panel check less often. |
+| A radiator **wasn't changed … didn't take the change**, or says **offline** | Check that it shows as online in the eWeLink app. Its Zigbee bridge has to be online too. |
+| **eWeLink doesn't let your developer app do that (error 407)** | eWeLink's free app isn't allowed to change that device type. Tell Claude what it says. |
