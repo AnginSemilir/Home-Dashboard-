@@ -2,6 +2,7 @@
 // Prices, telemetry, weather and events are generated around the given "now".
 
 import { encryptReading } from '../../js/kia.js';
+import { makeRelay } from '../../../relay/radiators-relay.js';
 
 export const ACCOUNT = 'A-1234ABCD';
 export const TARIFF = 'E-1R-AGILE-24-10-01-C';
@@ -9,6 +10,21 @@ export const CAMERA_ID = 'enterprises/proj-123/devices/CAM1';
 export const THERMO_ID = 'enterprises/proj-123/devices/THERMO1';
 export const KIA_KEY = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8='; // 32 bytes, test only
 export const KIA_URL = 'https://raw.githubusercontent.com/example/panel/kia-data/kia.json';
+export const RAD_RELAY = 'https://radiators.example.workers.dev';
+export const RAD_KEY = 'test-access-key-0123456789';
+
+/** eWeLink's records: a Zigbee bridge and five TRVZBs (firmware 1.4+ sends strings), as the relay sees them. */
+export function trvThings() {
+  const trv = (n, id, name, p, online = true) => ({ itemType: 1, index: n, itemData: { deviceid: id, name, online, extra: { uiid: 7017 }, params: { manTargetTemp: 200, autoTargetTemp: 190, ecoTargetTemp: 70, battery: 90, ...p } } });
+  return [
+    { itemType: 1, index: 0, itemData: { deviceid: '1000bridge', name: 'Zigbee Bridge Pro', online: true, extra: { uiid: 168 }, params: {} } },
+    trv(1, 'trv-living', 'Living room', { workMode: '2', curTargetTemp: 205, autoTargetTemp: 205, workState: '1', temperature: '192' }),
+    trv(2, 'trv-kitchen', 'Kitchen', { workMode: '0', curTargetTemp: 190, manTargetTemp: 190, workState: '0', temperature: '196' }),
+    trv(3, 'trv-dining', 'Dining room', { workMode: '2', curTargetTemp: 190, workState: '1', temperature: '178', battery: 12 }),
+    trv(4, 'trv-hall', 'Hallway', { workMode: '1', curTargetTemp: 70, workState: '0', temperature: '171' }),
+    trv(5, 'trv-cloak', 'Cloakroom', { workMode: '2', curTargetTemp: 180, workState: '0', temperature: '169' }, false),
+  ];
+}
 
 /** A realistic Agile day: cheap overnight, solar dip at lunch, 4–7pm peak. Pence inc VAT. */
 export function agilePrice(ms) {
@@ -131,6 +147,9 @@ export function fuseSettings(now) {
 }
 
 /** Settings as they'd look after a complete setup. */
+/** Settings for the radiators relay (opt-in: openPanel's `radiators: true`). */
+export const radiatorSettings = () => ({ relay: RAD_RELAY, key: RAD_KEY });
+
 export function fullSettings(now) {
   return {
     octopus: { account: ACCOUNT, apiKey: 'sk_test_key', pollSeconds: 60, discovered: { tariff: TARIFF, product: 'AGILE-24-10-01', mpan: '1900026354329', serial: '22L4132637', deviceId: '00-11-22-33-44-55-66-77', at: now } },
@@ -523,6 +542,43 @@ export async function installMocks(page, { now, dayStart, fail = new Set(), kiaR
       return json(route, got.length ? { receivedMessages: got.map((ev) => ({ ackId: `ack-${++ackN}`, message: { data: Buffer.from(JSON.stringify(ev)).toString('base64'), messageId: String(ackN), publishTime: ev.timestamp } })) } : {});
     }
     return json(route, { error: { code: 404, message: 'not found' } }, 404);
+  });
+
+  // The radiators relay: the real worker (relay/radiators-relay.js), in front of a fake eWeLink. The page is
+  // served from 127.0.0.1, so the mock says the request came from the panel's real address, and lets the test
+  // page read the answer. `fail`: 'radiators' (eWeLink down), 'radiator-offline' (a change doesn't go through).
+  const ewelink = { things: trvThings() };
+  const fakeKv = new Map([['ewelink', JSON.stringify({ at: 'at-test', rt: 'rt-test', atExpires: Date.now() + 20 * 864e5, rtExpires: Date.now() + 50 * 864e5, region: 'eu', renewed: Date.now() })]]);
+  const relayEnv = { EWELINK_APP_ID: 'APPIDTEST', EWELINK_APP_SECRET: 'secret-test', ACCESS_KEY: RAD_KEY, TOKENS: { get: async (k, t) => (fakeKv.has(k) ? (t === 'json' ? JSON.parse(fakeKv.get(k)) : fakeKv.get(k)) : null), put: async (k, v) => { fakeKv.set(k, v); } } };
+  const relay = makeRelay({
+    gap: 0,
+    fetch: async (url, opts = {}) => {
+      const u = new URL(String(url));
+      const reply = (body) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } });
+      calls.push({ service: 'ewelink', path: u.pathname, method: opts.method || 'GET', body: opts.body ? JSON.parse(opts.body) : undefined });
+      if (fail.has('radiators')) return reply({ error: 500, msg: 'internal error', data: {} });
+      if (u.pathname === '/v2/device/thing') return reply({ error: 0, msg: '', data: { thingList: JSON.parse(JSON.stringify(ewelink.things)), total: ewelink.things.length } });
+      if (u.pathname === '/v2/device/thing/status' && opts.method === 'POST') {
+        if (fail.has('radiator-offline')) return reply({ error: 4002, msg: 'device control fail', data: {} });
+        const { id, params } = JSON.parse(opts.body);
+        const d = ewelink.things.find((t) => t.itemData.deviceid === id)?.itemData;
+        Object.assign(d.params, params);
+        d.params.curTargetTemp = { 0: d.params.manTargetTemp, 1: d.params.ecoTargetTemp, 2: d.params.autoTargetTemp }[d.params.workMode];
+        return reply({ error: 0, msg: '', data: {} });
+      }
+      return reply({ error: 403, msg: 'api not found', data: {} });
+    },
+  });
+  await page.route(/^https:\/\/radiators\.example\.workers\.dev\//, async (route) => {
+    const req = route.request();
+    const h = req.headers();
+    calls.push({ service: 'radiators', url: req.url(), method: req.method(), headers: h, body: req.postData() ? JSON.parse(req.postData()) : undefined });
+    const headers = { Origin: 'https://anginsemilir.github.io', ...(h['x-access-key'] ? { 'X-Access-Key': h['x-access-key'] } : {}), ...(h['content-type'] ? { 'Content-Type': h['content-type'] } : {}) };
+    const res = await relay.fetch(new Request(req.url(), { method: req.method(), headers, body: req.method() === 'POST' ? req.postData() : undefined }), relayEnv);
+    return route.fulfill({
+      status: res.status, body: res.status === 204 ? '' : await res.text(),
+      headers: { 'content-type': res.headers.get('content-type') || 'text/plain', 'access-control-allow-origin': '*', 'access-control-allow-headers': 'content-type, x-access-key', 'access-control-allow-methods': 'GET, POST, OPTIONS' },
+    });
   });
 
   // Google's sign-in page: pretend the user approved and bounce back with a code.

@@ -20,6 +20,7 @@ import { listTracks, addTrack, removeTrack, MAX_BYTES } from './tracks.js';
 import { Octopus, regionFromTariff } from './octopus.js';
 import { Bright } from './bright.js';
 import { Fuse, normaliseDateAnswer, chartSummary } from './fuse.js';
+import { Radiators, newAccessKey } from './radiators.js';
 import { slotWhen, untilWords } from './ui.js';
 
 const ENV_LABEL = {
@@ -69,6 +70,8 @@ export function checklist(s, st) {
       'Spotify controls (optional, needs Premium)', s.panel.music === 'amazonmusic' ? 'the music button is set to Amazon Music'
         : s.spotify.clientId && !exportSpotify() ? (spotifyEnded() ? `the sign-in ended on ${new Date(spotifyEnded()).toLocaleDateString('en-GB', { day: 'numeric', month: 'long' })} (Spotify ends them after 6 months): tap Connect Spotify` : 'tap Connect Spotify') : '', 'spotify'),
     item(s.kia.url ? res('kia') : 'off', 'Kia battery (optional)', '', 'kia'),
+    item(s.radiators?.relay ? (s.radiators.key ? res('radiators') : 'todo') : 'off', 'Radiators (Sonoff TRVZB, optional)',
+      !s.radiators?.relay ? 'optional: docs/radiators.md' : !s.radiators.key ? 'type the access key' : st.radiators?.list?.length ? `${st.radiators.list.length} radiator${st.radiators.list.length === 1 ? '' : 's'}` : '', 'radiators'),
   ];
 }
 
@@ -540,6 +543,25 @@ export function openSettings(root, ctx) {
       keyOut.replaceChildren('New key (copy it into the GitHub secret KIA_PANEL_KEY): ', h('span', { class: 'mono' }, draft.kia.key));
     }, true), keyOut);
 
+  // Radiators
+  const radKey = input(draft.radiators, 'key', { type: 'password' });
+  const radKeyOut = h('div', { class: 'help' });
+  const rads = h('section', {}, h('h2', {}, 'Radiators (optional)'),
+    h('div', { class: 'help' }, 'Sonoff TRVZB radiator valves from the eWeLink app, through your own free relay on Cloudflare, which also lets Claude change them. One-off setup in docs/radiators.md. A tap on the Indoor tile opens them.'),
+    field('Relay address', input(draft.radiators, 'relay', { placeholder: 'https://radiators-relay.yourname.workers.dev' })),
+    field('Access key', radKey, 'The ACCESS_KEY you set on the relay. It is sent only to the relay.'),
+    btn('Generate a new key', async () => {
+      draft.radiators.key = newAccessKey();
+      radKey.value = draft.radiators.key;
+      radKeyOut.replaceChildren('New key (copy it into the relay\'s ACCESS_KEY secret, then Save & close): ', h('span', { class: 'mono' }, draft.radiators.key));
+    }, true), radKeyOut,
+    btn('Test', async () => {
+      const { radiators: list } = await new Radiators(draft).list({ fresh: true });
+      say(list.length
+        ? `Found ${list.length}: ${list.map((r) => `${r.name}${r.tempC != null ? ` ${r.tempC.toFixed(1)}°` : ''}`).join(', ')}.`
+        : "The relay answered, but eWeLink didn't list any radiator valves. Its setup page shows what eWeLink did list (docs/radiators.md).", !list.length);
+    }, true));
+
   // Panel
   const bool = (obj, key, label) => {
     const cb = h('input', { type: 'checkbox', checked: !!obj[key] });
@@ -634,7 +656,7 @@ export function openSettings(root, ctx) {
   const overlay = h('div', { class: 'settings', id: 'settings' }, h('div', { class: 'wrap' },
     h('h1', {}, 'Panel settings', h('span', {}, cancel, close)),
     h('section', {}, h('h2', {}, 'Setup checklist'), list, msg),
-    weather, energy, octo, google_, spotify_, kia, panel, move,
+    weather, energy, octo, google_, spotify_, kia, rads, panel, move,
     h('div', { class: 'help' }, 'Everything here is stored only in this browser on this tablet.'), version,
     // AGPL-3.0: a web app shows where its source is.
     h('div', { class: 'help' }, 'Free software (AGPL-3.0). ', h('a', { href: 'https://github.com/AnginSemilir/Home-Dashboard-', target: '_blank', rel: 'noopener noreferrer' }, 'Source code'))));

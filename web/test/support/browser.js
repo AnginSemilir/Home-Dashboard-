@@ -2,7 +2,7 @@
 // a fresh context per test with every outside service faked.
 import { chromium } from 'playwright';
 import { startServer } from './serve.js';
-import { installMocks, fullSettings } from './mocks.js';
+import { installMocks, fullSettings, radiatorSettings } from './mocks.js';
 
 export const NOW = Date.parse('2026-09-25T09:41:00+01:00');
 export const dayStartOf = (ms) => Date.parse(new Date(ms + 3600e3).toISOString().slice(0, 10) + 'T00:00:00+01:00'); // BST test dates only
@@ -25,6 +25,7 @@ export async function startBrowser() {
 export async function openPanel(env, {
   now = NOW, settings, viewport = { width: 1280, height: 800 }, userAgent, clock = 'fixed', fail, xss, kiaReading, initScript, homeMiniStopsAt,
   style, theme, geolocation, spotify, touch, readingsUntil, brightUntil, glow, brightAccount, fuse, fuseUntil, fuseNoGas, fuseNoElec, fuseView = 'D', fuseFuel = 'both',
+  radiators, // true: the radiators relay is set up (mocks.js runs the real relay in front of a fake eWeLink)
 } = {}) {
   // `geolocation`: { latitude, longitude } the tablet reports (location allowed); by default it's refused.
   const ctx = await env.browser.newContext({ viewport, userAgent, timezoneId: 'Europe/London', locale: 'en-GB', serviceWorkers: 'block',
@@ -41,6 +42,7 @@ export async function openPanel(env, {
   theme ??= process.env.PANEL_THEME;
   const s = settings === undefined ? fullSettings(now) : settings;
   if (s && (style || theme)) s.panel = { ...s.panel, ...(style ? { style } : {}), ...(theme ? { theme } : {}) };
+  if (s && radiators) s.radiators = radiatorSettings();
   if (s) {
     // Only on the first load, so tests can reload and keep what the page saved.
     await page.addInitScript((json) => { if (!sessionStorage.getItem('seeded')) { localStorage.setItem('wallpanel.settings.v1', json); sessionStorage.setItem('seeded', '1'); } }, JSON.stringify(s));

@@ -9,6 +9,7 @@ import { renderChart, renderHours, renderUsageDay, renderFuseChart as renderFuse
 import { groupDays } from './calendar.js';
 import { describe } from './weather.js';
 import { MUSIC_APPS, musicApp, ASSISTANTS, assistantApp } from './launcher.js';
+import { summary } from './radiators.js';
 
 const icon = (name, set = UI) => svg(set[name] || UI.camera);
 
@@ -199,8 +200,83 @@ export function buildPanel(root, on) {
   r.music = buildMusic(on);
   r.stats = buildStats(on);
   r.usage = buildUsage(on);
-  root.replaceChildren(r.panel, r.music.sheet, r.stats.sheet, r.usage.sheet, r.night, r.toast, r.soundHint);
+  r.rads = buildRadiators(on);
+  root.replaceChildren(r.panel, r.music.sheet, r.stats.sheet, r.usage.sheet, r.rads.sheet, r.night, r.toast, r.soundHint);
   return r;
+}
+
+/** The radiators (Sonoff TRVZB): a pop-up from the Indoor tile, one row per radiator. */
+function buildRadiators(on) {
+  const rd = {};
+  rd.sub = h('div', { class: 'st-sub' });
+  rd.rows = h('div', { class: 'rd-rows' });
+  rd.msg = h('div', { class: 'st-msg', role: 'status' });
+  const close = h('button', { class: 'st-close', 'aria-label': 'Close' }, icon('close'));
+  close.addEventListener('click', () => on.radClose?.());
+  rd.card = h('div', { class: 'st-card rd-card' }, close, h('h2', {}, 'Radiators'), rd.sub, rd.rows, rd.msg,
+    h('p', { class: 'st-note' }, 'Changing a temperature puts that radiator on ', h('b', {}, 'Manual'), ', so it stops following its schedule. Tap ',
+      h('b', {}, 'Schedule'), ' to put it back. ', h('b', {}, 'Off'), ' only keeps the room from getting very cold.'));
+  rd.sheet = h('div', { class: 'stats-sheet rads-sheet hidden', id: 'radiators', role: 'dialog', 'aria-label': 'Radiators' }, rd.card);
+  rd.rows.addEventListener('click', (e) => {
+    const b = e.target.closest('button[data-act]');
+    const id = b?.closest('[data-id]')?.dataset.id;
+    if (!b || !id || b.disabled) return;
+    if (b.dataset.act === 'up') on.radNudge?.(id, 0.5);
+    else if (b.dataset.act === 'down') on.radNudge?.(id, -0.5);
+    else on.radMode?.(id, b.dataset.act);
+  });
+  // As with the other pop-ups: a tap that started outside the card closes it.
+  rd.sheet.addEventListener('pointerdown', (e) => { rd.downOutside = e.target === rd.sheet; });
+  rd.sheet.addEventListener('click', (e) => { if (e.target === rd.sheet && rd.downOutside) on.radClose?.(); rd.downOutside = false; });
+  rd.card.addEventListener('pointerdown', () => { rd.touched = Date.now(); });
+  return rd;
+}
+
+export const radiatorsIsOpen = (r) => !r.rads.sheet.classList.contains('hidden');
+
+export function openRadiators(r) {
+  r.rads.sheet.classList.remove('hidden');
+  r.rads.touched = Date.now();
+}
+
+export function closeRadiators(r) { r.rads.sheet.classList.add('hidden'); }
+
+const degrees = (c) => (c == null ? '–' : `${c.toFixed(1)}°`);
+
+/**
+ * `data`: { list, at } from the relay; `st`: its status; `pending`: { id: °C } the user has tapped to but
+ * that isn't sent yet; `busy`: { id: true } while a change is on its way.
+ */
+export function renderRadiators(r, data, st = {}, { pending = {}, busy = {}, loading = false } = {}, now = Date.now()) {
+  const rd = r.rads;
+  const list = data?.list || [];
+  rd.sub.textContent = data?.at ? `From eWeLink · updated ${ago(data.at, now)}` : 'From eWeLink';
+  if (!list.length) {
+    rd.rows.replaceChildren(h('div', { class: 'st-empty' }, loading ? 'Asking eWeLink…' : st?.error ? '' : data ? 'eWeLink didn\'t list any radiator valves. The relay\'s setup page shows what it did list (docs/radiators.md).' : 'Asking eWeLink…'));
+  } else {
+    rd.rows.replaceChildren(...list.map((x) => {
+      const want = pending[x.id];
+      const shown = want ?? x.targetC;
+      const why = [
+        x.tempC != null ? `${degrees(x.tempC)} now` : 'temperature not known',
+        x.heating ? h('span', { class: 'heat' }, icon('flame'), 'Heating') : null,
+        !x.online ? h('span', { class: 'bad' }, 'offline') : null,
+        x.battery != null && x.battery <= 20 ? h('span', { class: 'bad' }, `battery ${Math.round(x.battery)}%`) : null,
+      ].filter(Boolean);
+      const parts = [];
+      why.forEach((p, i) => { if (i) parts.push(' · '); parts.push(p); });
+      const off = !x.online || busy[x.id];
+      const mode = (m) => h('button', { class: `fz-seg${x.mode === m && want == null ? ' on' : ''}`, type: 'button', 'data-act': m, 'aria-pressed': String(x.mode === m && want == null), disabled: off }, { schedule: 'Schedule', manual: 'Manual', off: 'Off' }[m]);
+      return h('div', { class: `rd-row${busy[x.id] ? ' busy' : ''}`, 'data-id': x.id },
+        h('div', { class: 'rd-what' }, h('div', { class: 'rd-name' }, x.name), h('div', { class: 'rd-now' }, ...parts)),
+        h('div', { class: 'rd-set' },
+          h('button', { class: 'rd-step', type: 'button', 'data-act': 'down', 'aria-label': `${x.name} cooler`, disabled: off }, '−'),
+          h('span', { class: `rd-target${want != null ? ' pending' : ''}`, 'aria-live': 'polite' }, degrees(shown)),
+          h('button', { class: 'rd-step', type: 'button', 'data-act': 'up', 'aria-label': `${x.name} warmer`, disabled: off }, '+')),
+        h('div', { class: 'fz-segs rd-modes', role: 'group', 'aria-label': `${x.name} mode` }, mode('schedule'), mode('manual'), mode('off')));
+    }));
+  }
+  rd.msg.replaceChildren(st?.error ? h('span', { class: 'bad' }, st.error) : '');
 }
 
 /** The Spotify controls: a pop-up over the panel, opened from the music button. */
@@ -829,14 +905,26 @@ export function renderTiles(r, st, s, now, tz = DEFAULT_TZ, bright = null, fuse 
   else if (bright) renderBrightTiles(r, bright, now, tz);
   else renderOctopusTiles(r, st, s, now);
 
-  // Indoor (Nest)
-  setDot(r.tIndoor.dot, st.status.thermostat);
+  // Indoor (Nest), and the radiators if they're set up (a tap on the tile opens them).
+  const rads = s.radiators?.relay && s.radiators?.key ? summary(st.radiators?.list || []) : null;
   const t = st.thermo;
-  if (t && Number.isFinite(t.tempC)) {
+  const nest = t && Number.isFinite(t.tempC);
+  setDot(r.tIndoor.dot, rads ? (nest || s.google.thermostatId ? worst(st.status.thermostat, st.status.radiators) : st.status.radiators) : st.status.thermostat);
+  r.tIndoor.label.textContent = !nest && rads ? 'Radiators' : 'Indoor';
+  const radsOn = (x) => (x.heating ? `${x.heating}/${x.total} rads on` : `${x.total} rad${x.total === 1 ? '' : 's'} idle`);
+  if (nest) {
     r.tIndoor.value.replaceChildren(`${t.tempC.toFixed(1)}°`, t.setpointC != null ? h('small', {}, `→ ${round1(t.setpointC)}°`) : '');
     const doing = t.hvac === 'HEATING' ? 'Heating' : t.hvac === 'COOLING' ? 'Cooling' : t.eco ? 'Eco' : t.mode === 'OFF' ? 'Off' : 'Idle';
     const state = t.hvac === 'HEATING' ? h('span', { class: 'heat' }, icon('flame'), doing) : doing;
-    r.tIndoor.extra.replaceChildren(h('div', { class: 'muted state' }, state, t.name ? ` · ${t.name}` : ''));
+    const after = rads?.total ? ` · ${radsOn(rads)}` : t.name ? ` · ${t.name}` : '';
+    r.tIndoor.extra.replaceChildren(h('div', { class: 'muted state' }, state, after));
+  } else if (rads) {
+    // No Nest: the radiators' rooms, coolest to warmest.
+    const range = rads.min == null ? '–' : Math.round(rads.min) === Math.round(rads.max) ? `${rads.max.toFixed(1)}°` : `${Math.round(rads.min)}–${Math.round(rads.max)}°`;
+    r.tIndoor.value.replaceChildren(range);
+    r.tIndoor.extra.replaceChildren(rads.total
+      ? h('div', { class: 'muted state' }, rads.heating ? h('span', { class: 'heat' }, icon('flame'), `${rads.heating} of ${rads.total} on`) : radsOn(rads))
+      : h('span', { class: 'muted' }, 'Tap to see them'));
   } else {
     r.tIndoor.value.textContent = '–';
     r.tIndoor.extra.replaceChildren(h('span', { class: 'muted' }, s.google.projectId ? '' : 'Set up Nest'));

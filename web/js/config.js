@@ -49,6 +49,11 @@ export const DEFAULTS = Object.freeze({
   },
   weather: { lat: null, lon: null, place: '' },
   kia: { url: '', key: '' },
+  // Sonoff TRVZB radiator valves through your own relay (docs/radiators.md). The key goes to that relay only.
+  radiators: {
+    relay: '',          // https://radiators-relay.<you>.workers.dev
+    key: '',            // the ACCESS_KEY set on the relay
+  },
   spotify: { clientId: '' }, // Spotify controls (optional; needs Premium). The sign-in itself is kept apart: see spotify.js
   panel: {
     cameraName: 'Front door',

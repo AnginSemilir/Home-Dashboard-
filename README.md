@@ -27,6 +27,7 @@ A wall panel for a Lenovo Tab M10 (3rd gen, TB328), built as **one web page on G
 | **On Fuse?** Electricity and gas, month so far | ✅ ⚠️ | The panel signs in as the Fuse app does (your mobile number and a text-message code) and reads its usage: a big total in £ and kWh for the **month so far** (or the day or year, with **D / M / Y**, and for **both fuels, just electricity or just gas**; gas's newest unreported days are estimated from the week before), a chart for the same period (a row per fuel, or **stacked** in £), and small boxes for today's electricity and yesterday's gas. Usually about an hour behind (gas can be later); it can't show live watts. Unofficial, so it may need a relay or a version bump: see [docs/fuse.md](docs/fuse.md). |
 | **Spotify controls** (optional, needs Premium) | ✅ | The music button shows what's playing; a tap opens play/pause, skip, volume and **Play on** (move it to another speaker). Spotify's Web API, signed in once from the panel. See [docs/spotify.md](docs/spotify.md). Amazon Music has no API for this, so its button just opens the app. |
 | **Buttons:** Camera, Music (Spotify or Amazon Music), AI (Claude or Gemini), Assistant, Home | ✅ | Android `intent:` links. In the free **WebView Kiosk** app, Claude and the Assistant go straight to listening and Home goes to the home screen; in Chrome they open the apps normally and Home can't work (use the swipe). See [docs/voice-and-apps.md](docs/voice-and-apps.md). |
+| **Radiators** (optional, Sonoff TRVZB) | ✅ 🧪 | Every room's temperature from your Sonoff TRVZB valves (eWeLink app). The Indoor tile counts the radiators heating; a tap opens them all, to change a temperature or switch between Schedule, Manual and Off. The same relay lets **Claude** read and change them (a custom connector). Through your own free relay on Cloudflare and eWeLink's free developer app. See [docs/radiators.md](docs/radiators.md). |
 | **Kia e-Niro battery** (optional) | 🧪 | A free GitHub Action reads the car's last-reported battery once an hour and publishes it **encrypted**. It's an experiment: Kia may block it. See [docs/kia.md](docs/kia.md). |
 | Two looks, light by day | ✅ | ⚙ → Panel → **Style**: *Bold* or *Ambient*. **Theme**: *Auto* goes light at sunrise and dark at sunset where the tablet is (its location, if allowed: [docs/tablet.md](docs/tablet.md), step 4), or always light / always dark. |
 | Night dimming, screen always on, offline start | ✅ | Near-black screen 22:30–06:30 when nobody's touched it for 90 s (tap to wake); Wake Lock; cached data if the internet drops. |
@@ -39,7 +40,7 @@ A wall panel for a Lenovo Tab M10 (3rd gen, TB328), built as **one web page on G
 
 The site is public, so it contains **no keys and no personal data**. Anyone else who opens the URL sees an empty "set me up" screen. You type your Octopus API key and Google details once, into the panel's own Settings screen on the tablet. They're stored only in that browser's storage, and the panel only ever sends each one to the service it belongs to. (One caveat: the browser shares that storage with any other page on `anginsemilir.github.io`. See [docs/tablet.md](docs/tablet.md#keeping-the-keys-safe).)
 
-The one exception is the optional Kia job: your Kia login goes into GitHub's encrypted **Actions secrets**, never into the code.
+The exceptions are the optional Kia job, whose Kia login goes into GitHub's encrypted **Actions secrets**, and the optional radiators relay, whose eWeLink app secret and sign-in stay in your own Cloudflare account. Neither is ever in the code.
 
 ## Set it up (about an hour)
 
@@ -51,6 +52,7 @@ The one exception is the optional Kia job: your Kia login goes into GitHub's enc
 6. **Voice:** "Hey Google", the shopping list and Spotify: [docs/voice-and-apps.md](docs/voice-and-apps.md).
 7. Optional: **Spotify controls** on the panel: [docs/spotify.md](docs/spotify.md). **Doorbell pop-up and chime**: [docs/doorbell.md](docs/doorbell.md).
 8. Optional: **Kia battery**: [docs/kia.md](docs/kia.md).
+9. Optional: **Radiators** (Sonoff TRVZB), on the panel and in Claude: [docs/radiators.md](docs/radiators.md).
 
 If something shows a small amber or red dot, tap the card for the reason, or see [docs/troubleshooting.md](docs/troubleshooting.md). To change colours, layout or add something, see [docs/customising.md](docs/customising.md).
 
@@ -58,16 +60,17 @@ The research behind each part (APIs, what's possible on Android, sources) is sav
 
 ## What I could and couldn't test
 
-Everything was tested in a browser against **fake** versions of every service: 176 unit tests and 124 browser tests (the browser tests run once per style), including clock-change days, midnight, night mode, sunrise/sunset theme changes, the camera's 5-minute stop and error handling, a Home Mini or Kia job that stops reporting, ticking off and adding shopping items, every button's link and three screen sizes. These things can only be confirmed on your tablet, and the setup checklist shows them:
+Everything was tested in a browser against **fake** versions of every service: 197 unit tests and 129 browser tests (the browser tests run once per style), including clock-change days, midnight, night mode, sunrise/sunset theme changes, the camera's 5-minute stop and error handling, a Home Mini or Kia job that stops reporting, ticking off and adding shopping items, the radiators relay (run for real against a fake eWeLink, signed as eWeLink's own worked examples) and its Claude tools, every button's link and three screen sizes. These things can only be confirmed on your tablet, and the setup checklist shows them:
 
 - that Octopus accepts calls from the page (if not, use the proxy in [docs/octopus.md](docs/octopus.md#if-octopus-is-blocked));
 - real Google sign-in and a real camera stream;
 - exactly what the AI (Claude or Gemini), Assistant and Home buttons open inside WebView Kiosk;
-- whether Kia lets GitHub's servers log in.
+- whether Kia lets GitHub's servers log in;
+- whether eWeLink's free developer app is allowed to see your TRVZBs (the relay's setup page shows what it sees).
 
 ## How it's built
 
-Plain HTML, CSS and JavaScript modules in [`web/`](web/), with no build step and no libraries, so you (or Claude) can edit it directly. [`web/js/`](web/js/) has one file per service (`octopus.js`, `google.js`, `nest.js`, `calendar.js`, `tasks.js`, `spotify.js`, `weather.js`, `kia.js`), plus `launcher.js` for the buttons, `ui.js` for the cards and `sun.js` for the light/dark switch. The two looks are `web/css/bold.css` and `web/css/ambient.css`. `.github/workflows/pages.yml` runs the tests and publishes `web/` on every push.
+Plain HTML, CSS and JavaScript modules in [`web/`](web/), with no build step and no libraries, so you (or Claude) can edit it directly. [`web/js/`](web/js/) has one file per service (`octopus.js`, `google.js`, `nest.js`, `calendar.js`, `tasks.js`, `spotify.js`, `weather.js`, `kia.js`, `radiators.js`), plus `launcher.js` for the buttons, `ui.js` for the cards and `sun.js` for the light/dark switch. The two looks are `web/css/bold.css` and `web/css/ambient.css`. `.github/workflows/pages.yml` runs the tests and publishes `web/` on every push. [`relay/`](relay/) has the optional Cloudflare relays you paste into your own account: `fuse-relay.js` and `radiators-relay.js` (which is also Claude's connector).
 
 ```sh
 npm install                      # Playwright, for the browser tests
