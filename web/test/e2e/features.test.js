@@ -72,8 +72,10 @@ test('shopping list: several items typed with commas are added one by one, in th
   await shop.locator('li[data-id]', { hasText: 'Tea bags' }).waitFor();
   assert.deepEqual(await shop.locator('li[data-id] .what').allInnerTexts(), ['Eggs', 'Butter', 'Tea bags', 'Milk', 'Bread', 'Bananas', 'Washing-up liquid']);
   // Google puts each new task at the top, so the last typed goes in first: the list ends up as typed.
-  const posts = calls.filter((c) => c.service === 'tasks' && c.method === 'POST').map((c) => c.body.title);
-  assert.deepEqual(posts, ['Tea bags', 'Butter', 'Eggs']);
+  // They're sent one after another, so the screen can show all three before the last has gone.
+  const posts = () => calls.filter((c) => c.service === 'tasks' && c.method === 'POST').map((c) => c.body.title);
+  for (let i = 0; i < 50 && posts().length < 3; i++) await page.waitForTimeout(100);
+  assert.deepEqual(posts(), ['Tea bags', 'Butter', 'Eggs']);
   await page.waitForTimeout(500); // the list is read again afterwards, and still reads as typed
   assert.deepEqual(await shop.locator('li[data-id] .what').allInnerTexts(), ['Eggs', 'Butter', 'Tea bags', 'Milk', 'Bread', 'Bananas', 'Washing-up liquid']);
   assert.deepEqual(problems, []);
