@@ -5,15 +5,24 @@
 //   • Claude, as a custom connector: /mcp/<access key>, with three tools (list_radiators,
 //     set_radiator_temperature, set_radiator_mode).
 // It signs in to eWeLink through your own free developer app (OAuth), keeps that sign-in in a KV namespace and
-// renews it by itself. It stores nothing else. Setup: docs/radiators.md. Tests: web/test/unit/radiators-relay.test.js.
+// renews it by itself. Optionally it also signs in to your Nest (Google's Smart Device Management API) and lets the
+// radiators run the boiler: every 2 minutes, while any radiator is heating it turns the Nest up so the boiler fires,
+// and once none is, back down. It stores nothing but the two sign-ins and that rule's last decision.
+// Setup: docs/radiators.md. Tests: web/test/unit/radiators-relay.test.js.
 //
 // To deploy: Cloudflare dashboard → Workers & Pages → Create → Create Worker → Edit code, paste this whole file, Deploy.
 // Then, on the worker (docs/radiators.md has every click):
 //   Settings → Variables and Secrets, each as a *Secret*:
 //     EWELINK_APP_ID, EWELINK_APP_SECRET   your app's APPID and APP SECRET from dev.ewelink.cc
 //     ACCESS_KEY                           a long random password you make up (the panel and Claude's address use it)
-//   Bindings → KV namespace, variable name TOKENS (where the eWeLink sign-in is kept)
-//   Settings → Trigger events → Cron: 17 4 * * *  (renews the sign-in even if nothing uses it for weeks)
+//   Bindings → KV namespace, variable name TOKENS (where the sign-ins are kept)
+//   Settings → Trigger events → Cron: */2 * * * *  (every 2 minutes: runs the boiler rule, and renews the
+//     eWeLink sign-in even if nothing uses it for weeks. Without the boiler rule, once a day is enough: 17 4 * * *)
+// To let the radiators run the boiler through your Nest, also these Secrets (docs/radiators.md, "The boiler"):
+//     GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET   the panel's Google OAuth client (docs/google.md)
+//     NEST_PROJECT_ID                          the panel's Device Access project ID
+//   and, if you like, these Text variables: BOILER_ON_C (default 25), BOILER_OFF_C (16), BOILER_FALLBACK_C (19),
+//     BOILER_CALLERS (radiator names, with commas, allowed to start the boiler; default: all of them).
 
 const PANEL = 'https://anginsemilir.github.io'; // the only page allowed to use /radiators
 const OAUTH_PAGE = 'https://c2ccdn.coolkit.cc/oauth/index.html';
@@ -29,7 +38,70 @@ const LIST_FRESH = 30e3; // reuse eWeLink's answer for 30 s: the free app allows
 const GAP = 600; // ms between calls when changing several radiators (eWeLink asks for 500 ms or more)
 const STATE_LIFE = 15 * 60e3; // how long a Connect eWeLink link stays valid
 export const MIN_C = 4, MAX_C = 35;
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
+
+// The boiler, through the Nest.
+const SDM = 'https://smartdevicemanagement.googleapis.com/v1';
+const GOOGLE_TOKEN = 'https://oauth2.googleapis.com/token';
+const SCOPE_SDM = 'https://www.googleapis.com/auth/sdm.service';
+export const BOILER = {
+  onC: 25, // the Nest's target while a radiator wants heat: well above the room, so the Nest calls for heat
+  offC: 16, // …and while none does. The Nest still keeps its own room above this, so it's also the backup
+  fallbackC: 19, // when the radiators can't be read for `fallbackAfter`, or the rule is turned off: a plain thermostat
+  minOn: 4 * 60e3, // once on, the boiler stays on at least this long…
+  minOff: 4 * 60e3, // …and once off, off this long, so it doesn't flick on and off
+  fallbackAfter: 15 * 60e3,
+};
+
+/** The boiler rule's settings: the defaults above, or the worker's BOILER_* variables. */
+export function boilerConfig(env = {}) {
+  const c = (v, d) => {
+    const x = Number(v);
+    return v != null && v !== '' && Number.isFinite(x) && x >= 5 && x <= 32 ? x : d;
+  };
+  return {
+    ...BOILER,
+    onC: c(env.BOILER_ON_C, BOILER.onC),
+    offC: c(env.BOILER_OFF_C, BOILER.offC),
+    fallbackC: c(env.BOILER_FALLBACK_C, BOILER.fallbackC),
+    callers: String(env.BOILER_CALLERS || '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean),
+  };
+}
+
+const andList = (names) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);
+
+/**
+ * The boiler rule: what to do now. `list` is the radiators (null when they couldn't be read), `st` what was
+ * decided last time. Returns the new state, and the Nest target to set (null: leave the Nest as it is).
+ */
+export function decide(list, st, cfg, now = Date.now()) {
+  const s = { enabled: false, calling: false, since: 0, failSince: 0, fallback: false, demand: [], ...st };
+  if (!s.enabled) return { state: s, target: null };
+  if (!list) {
+    // The radiators can't be read. For a while, carry on as before; then the Nest becomes a plain thermostat.
+    const failSince = s.failSince || now;
+    const fallback = now - failSince >= cfg.fallbackAfter;
+    const state = { ...s, failSince, fallback };
+    if (fallback) Object.assign(state, { calling: false, demand: [], since: s.fallback ? s.since : now });
+    return { state, target: fallback ? cfg.fallbackC : null };
+  }
+  const demand = list.filter((r) => r.online && r.heating && (!cfg.callers.length || cfg.callers.includes(r.name.toLowerCase()))).map((r) => r.name);
+  let calling = demand.length > 0;
+  const held = !s.fallback && calling !== s.calling && s.since && now - s.since < (s.calling ? cfg.minOn : cfg.minOff);
+  if (held) calling = s.calling;
+  const changed = calling !== s.calling || s.fallback;
+  return { state: { ...s, calling, demand, held: !!held, since: changed ? now : s.since, failSince: 0, fallback: false }, target: calling ? cfg.onC : cfg.offC };
+}
+
+/** The rule's state in a sentence (the setup page, the panel and Claude all show it). */
+export function boilerWords(b, cfg = BOILER) {
+  if (!b?.enabled) return 'Boiler rule off: the Nest runs the boiler by itself, like a normal thermostat.';
+  if (b.problem) return b.problem;
+  if (b.fallback) return `The radiators can't be read, so the Nest is a plain thermostat at ${fmt(cfg.fallbackC)}°C until they're back.`;
+  if (b.failSince) return `The radiators couldn't be read just now, so the boiler stays ${b.calling ? 'on' : 'off'} for the moment. If it lasts 15 minutes, the Nest becomes a plain thermostat at ${fmt(cfg.fallbackC)}°C.`;
+  if (b.calling) return b.demand?.length ? `Boiler on: ${andList(b.demand)} ${b.demand.length === 1 ? 'is' : 'are'} heating.` : 'Boiler on for a few more minutes (it runs at least 4 minutes at a time).';
+  return b.held ? `Boiler off: ${andList(b.demand)} ${b.demand.length === 1 ? 'wants' : 'want'} heat, so it starts in a few minutes (it rests at least 4).` : 'Boiler off: no radiator needs heat.';
+}
 
 const enc = new TextEncoder();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -184,7 +256,7 @@ export const TOOLS = [
   {
     name: 'list_radiators',
     title: 'List the radiators',
-    description: 'List the Sonoff radiator valves (TRVs) in the home: for each, the room temperature it measures, its target temperature, its mode (following its schedule, manual, or off), whether its valve is open and heating, its battery and whether it is online. Temperatures are in °C.',
+    description: 'List the Sonoff radiator valves (TRVs) in the home: for each, the room temperature it measures, its target temperature, its mode (following its schedule, manual, or off), whether its valve is open and heating, its battery and whether it is online. Also says whether the boiler is on, when the radiators run it. Temperatures are in °C.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
@@ -213,7 +285,8 @@ export const TOOLS = [
 ];
 const INSTRUCTIONS = 'These tools control the Sonoff TRVZB radiator valves in the user\'s home, through their eWeLink account. Temperatures are °C. '
   + 'Call list_radiators first to see the radiators\' names. Setting a temperature switches that radiator to manual mode until it is set back to "schedule". '
-  + 'A radiator only gets warm while the boiler is heating.';
+  + 'A radiator only gets warm while the boiler is heating. If the boiler rule is on (list_radiators says), the boiler fires by itself '
+  + 'whenever any radiator is heating, through the Nest thermostat: don\'t change the Nest\'s temperature, change the radiators.';
 
 const MODE_WORDS = { schedule: 'back on its schedule', manual: 'on manual (holding its manual temperature)', off: 'off' };
 
@@ -221,12 +294,15 @@ const MODE_WORDS = { schedule: 'back on its schedule', manual: 'on manual (holdi
 /** The worker. `fetch` and `gap` can be swapped in tests (the panel's browser tests run it against a fake eWeLink). */
 export function makeRelay({ fetch: http = (...a) => fetch(...a), gap = GAP } = {}) {
   let cached = null; // { at, list, others }: eWeLink's last answer, shared by the panel and Claude for LIST_FRESH
+  let gAccess = null; // { token, exp }: Google's short-lived access token
+  let nestName = null; // enterprises/…/devices/…: the thermostat, once found
 
   const missing = (env) => [
     ...['EWELINK_APP_ID', 'EWELINK_APP_SECRET', 'ACCESS_KEY'].filter((k) => !env[k]),
     ...(env.TOKENS?.get ? [] : ['TOKENS (KV namespace binding)']),
   ];
 
+  const missingGoogle = (env) => ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET', 'NEST_PROJECT_ID'].filter((k) => !env[k]);
   const loadTokens = async (env) => env.TOKENS.get('ewelink', 'json');
   const saveTokens = (env, t) => env.TOKENS.put('ewelink', JSON.stringify(t));
 
@@ -321,12 +397,141 @@ export function makeRelay({ fetch: http = (...a) => fetch(...a), gap = GAP } = {
     return { done, failed, c, mode: wanted.temperature != null && wanted.temperature !== '' ? 'manual' : wanted.mode };
   }
 
+  // --- The Nest (Google's Smart Device Management API) ---
+  // The trigger often starts in a fresh worker, so the access token (an hour) and the thermostat's name are
+  // kept with the sign-in in KV too: about one write an hour.
+  async function googleToken(env) {
+    if (gAccess && gAccess.exp > Date.now() + 60e3) return gAccess.token;
+    const g = await env.TOKENS.get('google', 'json');
+    if (!g?.rt) throw new Problem(503, 'The Nest isn\'t connected yet. Open the relay\'s setup page and press Connect Nest.');
+    if (g.at && g.exp > Date.now() + 60e3) {
+      gAccess = { token: g.at, exp: g.exp };
+      return g.at;
+    }
+    const res = await http(GOOGLE_TOKEN, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ client_id: env.GOOGLE_CLIENT_ID, client_secret: env.GOOGLE_CLIENT_SECRET, refresh_token: g.rt, grant_type: 'refresh_token' }).toString(),
+    });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok || !j.access_token) {
+      if (j.error === 'invalid_grant') throw new Problem(503, 'Google ended the Nest sign-in. Open the relay\'s setup page and press Connect Nest again. (If it happens every 7 days, your Google app is still in Testing: publish it, as in docs/google.md.)');
+      throw new Problem(502, `Google wouldn't renew the Nest sign-in (${j.error_description || j.error || res.status}).`);
+    }
+    gAccess = { token: j.access_token, exp: Date.now() + (j.expires_in || 3600) * 1000 };
+    await env.TOKENS.put('google', JSON.stringify({ ...g, at: gAccess.token, exp: gAccess.exp }));
+    return gAccess.token;
+  }
+
+  async function sdm(env, method, path, body) {
+    const res = await http(`${SDM}/${path}`, {
+      method,
+      headers: { Authorization: `Bearer ${await googleToken(env)}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (res.status === 401) gAccess = null;
+      throw new Problem(res.status === 429 ? 429 : 502, `Google's Nest service answered ${res.status}${j.error?.message ? `: ${j.error.message}` : ''}`);
+    }
+    return j;
+  }
+
+  const nestLabel = (d) => d.parentRelations?.[0]?.displayName || d.traits?.['sdm.devices.traits.Info']?.customName || 'Nest thermostat';
+
+  /** The Nest thermostat, as it is now. */
+  async function thermostat(env) {
+    if (!nestName) nestName = (await env.TOKENS.get('google', 'json'))?.device || null;
+    if (!nestName) {
+      const { devices = [] } = await sdm(env, 'GET', `enterprises/${encodeURIComponent(env.NEST_PROJECT_ID)}/devices`);
+      const stats = devices.filter((d) => d.type === 'sdm.devices.types.THERMOSTAT');
+      const want = String(env.NEST_DEVICE || '').trim().toLowerCase();
+      const d = (want && stats.find((x) => nestLabel(x).toLowerCase() === want || x.name.toLowerCase().endsWith(want))) || stats[0];
+      if (!d) throw new Problem(404, 'Google lists no Nest thermostat for this sign-in. Press Connect Nest again and tick the thermostat on Google\'s screen.');
+      nestName = d.name;
+      const g = await env.TOKENS.get('google', 'json');
+      if (g) await env.TOKENS.put('google', JSON.stringify({ ...g, device: nestName }));
+    }
+    let d;
+    try {
+      d = await sdm(env, 'GET', nestName);
+    } catch (e) {
+      // Gone (removed from the sign-in, or replaced): look for it again next time.
+      if (/answered 404/.test(e.message)) {
+        nestName = null;
+        const g = await env.TOKENS.get('google', 'json');
+        if (g?.device) { delete g.device; await env.TOKENS.put('google', JSON.stringify(g)); }
+      }
+      throw e;
+    }
+    const t = d.traits || {};
+    const n = (v) => (typeof v === 'number' && Number.isFinite(v) ? Math.round(v * 10) / 10 : null);
+    return {
+      name: d.name, label: nestLabel(d),
+      mode: t['sdm.devices.traits.ThermostatMode']?.mode || 'UNKNOWN',
+      eco: t['sdm.devices.traits.ThermostatEco']?.mode || 'OFF',
+      heatC: n(t['sdm.devices.traits.ThermostatTemperatureSetpoint']?.heatCelsius),
+      ambientC: n(t['sdm.devices.traits.Temperature']?.ambientTemperatureCelsius),
+      hvac: t['sdm.devices.traits.ThermostatHvac']?.status || 'UNKNOWN',
+    };
+  }
+
+  /** Point the Nest at `c` °C, if it isn't already and can be changed. Returns why not, or ''. */
+  async function setNest(env, c) {
+    const t = await thermostat(env);
+    if (t.mode !== 'HEAT') return `The Nest is ${t.mode === 'OFF' ? 'off' : `in ${t.mode.toLowerCase()} mode`}, so the boiler rule leaves it alone. Set it to Heat to let the radiators run the boiler.`;
+    if (t.eco === 'MANUAL_ECO') return 'The Nest is in Eco, which blocks changes, so the boiler rule leaves it alone. Turn Eco off on the Nest (and Home/Away Assist\'s automatic Eco).';
+    if (t.heatC == null || Math.abs(t.heatC - c) > 0.05) {
+      await sdm(env, 'POST', `${t.name}:executeCommand`, { command: 'sdm.devices.commands.ThermostatTemperatureSetpoint.SetHeat', params: { heatCelsius: c } });
+    }
+    return '';
+  }
+
+  const loadBoiler = async (env) => (await env.TOKENS.get('boiler', 'json')) || { enabled: false };
+  // KV's free plan allows 1,000 writes a day, and the rule runs 720 times: so it saves only what changed.
+  const boilerKey = (b) => JSON.stringify([b.enabled, b.calling, b.since, b.failSince, b.fallback, b.held, b.demand, b.problem]);
+
+  /** One run of the boiler rule (the trigger, every 2 minutes). */
+  async function boilerStep(env) {
+    const before = await loadBoiler(env);
+    if (!before.enabled || missingGoogle(env).length) return before;
+    const cfg = boilerConfig(env);
+    let list = null;
+    try { list = await radiators(env, { fresh: true }); } catch { /* treated as "can't read the radiators" */ }
+    const { state, target } = decide(list, before, cfg);
+    state.problem = '';
+    if (target != null) {
+      try { state.problem = await setNest(env, target); } catch (e) { state.problem = `Couldn't reach the Nest: ${e.message}`; }
+    }
+    if (boilerKey(state) !== boilerKey(before)) await env.TOKENS.put('boiler', JSON.stringify({ ...state, changed: Date.now() }));
+    return state;
+  }
+
+  /** Turn the boiler rule on or off. Off: the Nest goes back to being a plain thermostat. */
+  async function setBoiler(env, on) {
+    const cfg = boilerConfig(env);
+    const b = { ...(await loadBoiler(env)), enabled: on, calling: false, since: 0, failSince: 0, fallback: false, held: false, demand: [], problem: '' };
+    await env.TOKENS.put('boiler', JSON.stringify({ ...b, changed: Date.now() }));
+    if (on) return boilerStep(env);
+    try { b.problem = await setNest(env, cfg.fallbackC); } catch (e) { b.problem = `Couldn't reach the Nest: ${e.message}`; }
+    if (b.problem) await env.TOKENS.put('boiler', JSON.stringify({ ...b, changed: Date.now() }));
+    return b;
+  }
+
+  /** What the panel and Claude are told about the boiler. */
+  async function boilerStatus(env) {
+    if (missingGoogle(env).length) return { enabled: false, words: '' };
+    const b = await loadBoiler(env);
+    return { enabled: !!b.enabled, calling: !!b.calling, demand: b.demand || [], fallback: !!b.fallback, words: boilerWords(b, boilerConfig(env)) };
+  }
+
   // --- MCP (Streamable HTTP, without sessions: every call stands alone) ---
   async function tool(env, name, args) {
     if (name === 'list_radiators') {
       const list = await radiators(env);
+      const boiler = await boilerStatus(env);
       if (!list.length) return 'eWeLink didn\'t list any radiator valves on this account. (A free eWeLink developer app may not be allowed to see them: the relay\'s setup page shows what eWeLink did list.)';
-      return list.map(describe).join('\n');
+      return [...(boiler.enabled ? [boiler.words] : []), ...list.map(describe)].join('\n');
     }
     if (name === 'set_radiator_temperature' || name === 'set_radiator_mode') {
       const wanted = name === 'set_radiator_temperature' ? { temperature: args.temperature } : { mode: args.mode };
@@ -392,14 +597,14 @@ export function makeRelay({ fetch: http = (...a) => fetch(...a), gap = GAP } = {
     try {
       if (req.method === 'GET') {
         const list = await radiators(env, { fresh: new URL(req.url).searchParams.has('fresh') });
-        return json({ radiators: list, at: cached?.at ?? Date.now() }, 200, cors);
+        return json({ radiators: list, at: cached?.at ?? Date.now(), boiler: await boilerStatus(env) }, 200, cors);
       }
       if (req.method === 'POST') {
         let body;
         try { body = await req.json(); } catch { throw new Problem(400, 'The request wasn\'t JSON.'); }
         const r = await change(env, body?.radiator, { temperature: body?.temperature, mode: body?.mode });
         if (!r.done.length) throw new Problem(502, r.failed[0]?.error || 'Nothing was changed.');
-        return json({ done: r.done, failed: r.failed, radiators: cached?.list ?? [], at: cached?.at ?? Date.now() }, 200, cors);
+        return json({ done: r.done, failed: r.failed, radiators: cached?.list ?? [], at: cached?.at ?? Date.now(), boiler: await boilerStatus(env) }, 200, cors);
       }
       return json({ error: 'Not allowed' }, 405, cors);
     } catch (e) {
@@ -465,10 +670,71 @@ export function makeRelay({ fetch: http = (...a) => fetch(...a), gap = GAP } = {
     return page('Radiators relay', `<h1>Radiators relay</h1>${status}
 <p><a class="btn" href="/login?key=${encodeURIComponent(key)}">${t?.at ? 'Connect eWeLink again' : 'Connect eWeLink'}</a></p>
 ${list}
+${await boilerSection(env, origin, key)}
 <h2>Addresses</h2>
 <p>In your eWeLink developer app, the <b>Redirect URL</b> must be exactly:<br><code>${esc(origin)}/callback</code></p>
 <p>On the panel (⚙ → Radiators): relay address <code>${esc(origin)}</code> and your access key.</p>
 <p>For Claude (a custom connector), the address is:<br><code>${esc(origin)}/mcp/${esc(key)}</code><br><span class="muted">It contains your access key, so keep it as private as a password.</span></p>`);
+  }
+
+  /** The setup page's part about the boiler (the Nest). */
+  async function boilerSection(env, origin, key) {
+    const head = '<h2>The boiler (through your Nest)</h2>';
+    const gaps = missingGoogle(env);
+    const redirect = `<p class="muted">In Google Cloud, your OAuth client's <b>Authorised redirect URIs</b> must include:<br><code>${esc(origin)}/nest/callback</code></p>`;
+    if (gaps.length) return `${head}<p>Optional: let the radiators start and stop the boiler. It needs ${gaps.map((g) => `<code>${esc(g)}</code>`).join(', ')} (docs/radiators.md, "The boiler").</p>${redirect}`;
+    const g = await env.TOKENS.get('google', 'json');
+    const connect = `<a class="btn" href="/nest/login?key=${encodeURIComponent(key)}">${g?.rt ? 'Connect Nest again' : 'Connect Nest'}</a>`;
+    if (!g?.rt) return `${head}<p>Nest: <b>not connected yet</b>.</p><p>${connect}</p>${redirect}`;
+    let nest;
+    try {
+      const t = await thermostat(env);
+      nest = `<p>Nest: <span class="ok"><b>connected</b></span>: ${esc(t.label)}, ${esc(fmt(t.ambientC))}° now, set to ${esc(fmt(t.heatC))}°, ${esc(t.mode.toLowerCase())}${t.eco === 'MANUAL_ECO' ? ', <span class="bad">in Eco</span>' : ''}${t.hvac === 'HEATING' ? ', <b>heating</b>' : ''}.</p>`;
+    } catch (e) {
+      nest = `<p class="bad">${esc(e.message)}</p>`;
+    }
+    const b = await loadBoiler(env);
+    const cfg = boilerConfig(env);
+    const form = (on, label) => `<form method="post" action="/boiler" style="display:inline"><input type="hidden" name="key" value="${esc(key)}"><input type="hidden" name="on" value="${on ? 1 : 0}"><button class="btn" type="submit">${label}</button></form>`;
+    const rule = b.enabled
+      ? `<p><b>Boiler rule: on.</b> ${esc(boilerWords(b, cfg))}</p><p class="muted">While any radiator${cfg.callers.length ? ` among ${esc(cfg.callers.join(', '))}` : ''} is heating, the Nest is set to ${fmt(cfg.onC)}°, so the boiler fires; once none is, back to ${fmt(cfg.offC)}°. Checked every 2 minutes, by the worker's Cron Trigger (*/2 * * * *).</p>${form(false, 'Turn the boiler rule off')}`
+      : `<p><b>Boiler rule: off.</b> The Nest runs the boiler by itself.</p>${form(true, 'Turn the boiler rule on')}<p class="muted">Before you do: turn off the Nest's schedule and Auto-Schedule, and Eco (docs/radiators.md).</p>`;
+    return `${head}${nest}<p>${connect}</p>${rule}${redirect}`;
+  }
+
+  async function nestLogin(env, origin) {
+    const params = new URLSearchParams({
+      client_id: env.GOOGLE_CLIENT_ID, redirect_uri: `${origin}/nest/callback`, response_type: 'code',
+      access_type: 'offline', prompt: 'consent', scope: SCOPE_SDM, state: await state(env),
+    });
+    return `https://nestservices.google.com/partnerconnections/${encodeURIComponent(env.NEST_PROJECT_ID)}/auth?${params}`;
+  }
+
+  async function nestCallback(req, env, origin) {
+    const q = new URL(req.url).searchParams;
+    if (!(await stateOk(env, q.get('state')))) return page('Radiators relay', '<h1>That sign-in link has expired</h1><p>Go back to the relay\'s setup page and press Connect Nest again.</p>', 400);
+    if (q.get('error') || !q.get('code')) return page('Radiators relay', `<h1>Google didn't connect the Nest</h1><p>${esc(q.get('error') || 'No code came back.')} Try Connect Nest again.</p>`, 400);
+    const res = await http(GOOGLE_TOKEN, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ code: q.get('code'), client_id: env.GOOGLE_CLIENT_ID, client_secret: env.GOOGLE_CLIENT_SECRET, redirect_uri: `${origin}/nest/callback`, grant_type: 'authorization_code' }).toString(),
+    });
+    const j = await res.json().catch(() => ({}));
+    if (!res.ok || !j.refresh_token) {
+      const why = j.error_description || j.error || `Google answered ${res.status}`;
+      return page('Radiators relay', `<h1>Couldn't connect the Nest</h1><p class="bad">${esc(why)}</p><p>${/redirect_uri/i.test(why) ? `Add <code>${esc(origin)}/nest/callback</code> to your OAuth client's Authorised redirect URIs in Google Cloud, then try again.` : 'Try Connect Nest again.'}</p>`, 502);
+    }
+    gAccess = { token: j.access_token, exp: Date.now() + (j.expires_in || 3600) * 1000 };
+    await env.TOKENS.put('google', JSON.stringify({ rt: j.refresh_token, scope: j.scope || '', connected: Date.now(), at: gAccess.token, exp: gAccess.exp }));
+    nestName = null;
+    let found;
+    try {
+      const t = await thermostat(env);
+      found = `<p>Found <b>${esc(t.label)}</b>: ${esc(fmt(t.ambientC))}° now, set to ${esc(fmt(t.heatC))}°.</p>`;
+    } catch (e) {
+      found = `<p class="bad">Connected, but the thermostat couldn't be read: ${esc(e.message)}</p>`;
+    }
+    return page('Radiators relay', `<h1 class="ok">Nest connected</h1>${found}<p>Go back to the setup page to turn the boiler rule on.</p>`);
   }
 
   async function callback(req, env, origin) {
@@ -497,6 +763,7 @@ ${list}
   }
 
   return {
+    boilerStep, // for tests
     async fetch(req, env) {
       const url = new URL(req.url);
       const origin = url.origin;
@@ -514,8 +781,24 @@ ${list}
         if (missing(env).length || !same(key, env.ACCESS_KEY)) return new Response('Not found', { status: 404 });
         return mcp(req, env);
       }
+      if (path === '/boiler' && req.method === 'POST') {
+        let form;
+        try { form = await req.formData(); } catch { return new Response('Not found', { status: 404 }); }
+        const key = form.get('key');
+        if (missing(env).length || missingGoogle(env).length || !same(key, env.ACCESS_KEY)) return new Response('Not found', { status: 404 });
+        await setBoiler(env, form.get('on') === '1');
+        return new Response(null, { status: 303, headers: { Location: `/setup?key=${encodeURIComponent(key)}`, 'Cache-Control': 'no-store' } });
+      }
       if (req.method !== 'GET') return new Response('Not found', { status: 404 });
       if (path === '/setup') return setup(req, env, origin, url.searchParams.get('key'));
+      if (path === '/nest/login') {
+        if (missing(env).length || missingGoogle(env).length || !same(url.searchParams.get('key'), env.ACCESS_KEY)) return new Response('Not found', { status: 404 });
+        return Response.redirect(await nestLogin(env, origin), 302);
+      }
+      if (path === '/nest/callback') {
+        if (missing(env).length || missingGoogle(env).length) return new Response('Not found', { status: 404 });
+        return nestCallback(req, env, origin);
+      }
       if (path === '/login') {
         if (missing(env).length || !same(url.searchParams.get('key'), env.ACCESS_KEY)) return new Response('Not found', { status: 404 });
         return Response.redirect(await loginUrl(env, `${origin}/callback`), 302);
@@ -528,12 +811,15 @@ ${list}
       return new Response('Not found', { status: 404 });
     },
 
-    /** The daily Cron Trigger: renew the sign-in before it can run out, even if nothing used it for weeks. */
+    /** The Cron Trigger: renew the eWeLink sign-in before it can run out, and run the boiler rule. */
     async scheduled(event, env, ctx) {
       const job = (async () => {
         if (missing(env).length) return;
-        const t = await loadTokens(env);
-        if (t?.at && t.atExpires - Date.now() < CRON_RENEW_BEFORE) await renew(env, t);
+        try {
+          const t = await loadTokens(env);
+          if (t?.at && t.atExpires - Date.now() < CRON_RENEW_BEFORE) await renew(env, t);
+        } catch { /* the setup page and the panel say what's wrong; the boiler rule still runs */ }
+        if (!missingGoogle(env).length) await boilerStep(env);
       })();
       ctx?.waitUntil?.(job);
       return job;

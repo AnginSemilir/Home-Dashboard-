@@ -29,6 +29,18 @@ export function cleanList(list) {
   }));
 }
 
+/** What the relay says the boiler is doing (when it runs the boiler through the Nest). */
+export function cleanBoiler(b) {
+  if (!b || typeof b !== 'object' || b.enabled !== true) return { enabled: false };
+  return {
+    enabled: true,
+    calling: b.calling === true,
+    fallback: b.fallback === true,
+    demand: Array.isArray(b.demand) ? b.demand.filter((x) => typeof x === 'string') : [],
+    words: typeof b.words === 'string' ? b.words.slice(0, 300) : '',
+  };
+}
+
 export class Radiators {
   constructor(settings) { this.s = settings; }
 
@@ -44,7 +56,7 @@ export class Radiators {
   async list({ fresh = false } = {}) {
     this.#check();
     const body = await fetchJSON(`${this.base}/radiators${fresh ? '?fresh' : ''}`, { headers: { 'X-Access-Key': this.s.radiators.key } });
-    return { radiators: cleanList(body?.radiators), at: Date.now() }; // the tablet's clock, not the relay's
+    return { radiators: cleanList(body?.radiators), at: Date.now(), boiler: cleanBoiler(body?.boiler) }; // the tablet's clock, not the relay's
   }
 
   /** Change one radiator: `{ temperature }` (which also puts it on manual) or `{ mode }`. */
@@ -55,7 +67,7 @@ export class Radiators {
       headers: { 'X-Access-Key': this.s.radiators.key, 'Content-Type': 'application/json' },
       body: JSON.stringify({ radiator: id, ...change }),
     });
-    return { radiators: cleanList(body?.radiators), at: Date.now(), done: Array.isArray(body?.done) ? body.done : [] };
+    return { radiators: cleanList(body?.radiators), at: Date.now(), boiler: cleanBoiler(body?.boiler), done: Array.isArray(body?.done) ? body.done : [] };
   }
 }
 

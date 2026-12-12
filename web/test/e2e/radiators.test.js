@@ -161,3 +161,27 @@ test('Settings: the checklist line, and Test lists the radiators; not set up, no
   await page.locator('#settings .checklist li', { hasText: 'Radiators (Sonoff TRVZB, optional) · optional: docs/radiators.md' }).waitFor();
   await ctx.close();
 });
+
+test('when the radiators run the boiler through the Nest: the pop-up says what it is doing, and the tile drops the Nest\'s target', async () => {
+  const boiler = { enabled: true, calling: true, since: Date.now() - 60e3, demand: ['Dining room', 'Living room'], fallback: false };
+  const { ctx, page, problems } = await openPanel(env, { radiators: true, boiler });
+  await page.locator('#tiles .indoor .extra', { hasText: 'rads on' }).waitFor();
+  assert.equal(await page.locator('#tiles .indoor .t-value').textContent(), '20.5°', 'no "→ 25°": the Nest is only the boiler\'s switch now');
+  await page.locator('#tiles .indoor').click();
+  const line = page.locator('#radiators .rd-boiler.on');
+  await line.waitFor();
+  assert.equal(await line.textContent(), 'Boiler on: Dining room and Living room are heating.');
+  assert.equal(await line.locator('svg').count(), 1, 'with the flame');
+  assert.deepEqual(problems, []);
+  await ctx.close();
+});
+
+test('without the boiler rule, the pop-up has no boiler line and the tile keeps the Nest\'s target', async () => {
+  const { ctx, page } = await openPanel(env, { radiators: true });
+  await page.locator('#tiles .indoor .extra', { hasText: 'rads on' }).waitFor();
+  assert.match(await page.locator('#tiles .indoor .t-value').textContent(), /→/);
+  await page.locator('#tiles .indoor').click();
+  await page.locator('#radiators .rd-row').first().waitFor();
+  assert.ok(await page.locator('#radiators .rd-boiler').isHidden());
+  await ctx.close();
+});

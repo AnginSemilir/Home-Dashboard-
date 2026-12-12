@@ -50,7 +50,7 @@ export const state = {
   fuseDays: cache.fuseDays || {}, // Fuse's hourly bars for today and yesterday: { 'YYYY-MM-DD': { at, elec, gas, export, has } }
   fuseNewest: cache.fuseNewest || null, // { elec, gas }: when each fuel's newest reading ends (for the ⚙ checklist)
   fuseRanges: cache.fuseRanges || {}, // this month's daily bars and this year's monthly bars: { 'M:2026-10' | 'Y:2026': { at, pid, elec, gas, export, has, skipped } }
-  radiators: cache.radiators || null, // { list, at }: the radiator valves, from your relay
+  radiators: cache.radiators || null, // { list, at, boiler }: the radiator valves (and the boiler rule), from your relay
 };
 
 const persist = () => saveCache({
@@ -574,7 +574,7 @@ function renderRadiators() {
 
 async function refreshRadiators({ fresh = false } = {}) {
   const r = await radiators.list({ fresh });
-  state.radiators = { list: r.radiators, at: r.at };
+  state.radiators = { list: r.radiators, at: r.at, boiler: r.boiler };
 }
 
 async function openRadiators() {
@@ -627,7 +627,7 @@ async function sendRadiator(id, change) {
   renderRadiators();
   try {
     const r = await radiators.set(id, change);
-    state.radiators = { list: r.radiators, at: r.at };
+    state.radiators = { list: r.radiators, at: r.at, boiler: r.boiler };
     state.status.radiators = { ok: true, at: Date.now() };
     ui.toast(refs, change.temperature != null ? `${name}: ${change.temperature.toFixed(1)}° (Manual)` : `${name}: ${MODE_LABEL[change.mode]}`);
   } catch (e) {

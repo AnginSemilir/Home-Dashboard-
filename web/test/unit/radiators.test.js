@@ -75,3 +75,11 @@ test('it sends the key to the relay only, and a change as the relay expects it',
   await assert.rejects(r.list(), /401 The relay refused the access key/);
   await assert.rejects(new Radiators(settings('https://r.example.workers.dev', '')).list(), /access key/);
 });
+
+test('the boiler\'s state from the relay is checked too', async () => {
+  const { cleanBoiler } = await import('../../js/radiators.js');
+  assert.deepEqual(cleanBoiler(undefined), { enabled: false });
+  assert.deepEqual(cleanBoiler({ enabled: 'yes' }), { enabled: false });
+  assert.deepEqual(cleanBoiler({ enabled: true, calling: true, demand: ['Kitchen', 7], words: 'Boiler on: Kitchen is heating.', extra: 1 }),
+    { enabled: true, calling: true, fallback: false, demand: ['Kitchen'], words: 'Boiler on: Kitchen is heating.' });
+});

@@ -165,7 +165,7 @@ export function fullSettings(now) {
  * Install fake network for a Playwright page. Returns a log of calls, and `fail` to make a
  * service return errors (e.g. fail.add('octopus')).
  */
-export async function installMocks(page, { now, dayStart, fail = new Set(), kiaReading, xss = false, homeMiniStopsAt, readingsUntil, brightUntil, glow = false, brightAccount = 'one', fuseUntil, fuseNoGas = false, fuseNoElec = false } = {}) {
+export async function installMocks(page, { now, dayStart, fail = new Set(), kiaReading, xss = false, homeMiniStopsAt, readingsUntil, brightUntil, glow = false, brightAccount = 'one', fuseUntil, fuseNoGas = false, fuseNoElec = false, boiler } = {}) {
   const calls = [];
   const json = (route, body, status = 200) => route.fulfill({ status, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify(body) });
   const kiaPayload = await encryptReading(kiaReading || { battery: 78, range: 182, charging: false, plugged: false, updated: now - 2 * 3600e3 }, KIA_KEY);
@@ -549,7 +549,9 @@ export async function installMocks(page, { now, dayStart, fail = new Set(), kiaR
   // page read the answer. `fail`: 'radiators' (eWeLink down), 'radiator-offline' (a change doesn't go through).
   const ewelink = { things: trvThings() };
   const fakeKv = new Map([['ewelink', JSON.stringify({ at: 'at-test', rt: 'rt-test', atExpires: Date.now() + 20 * 864e5, rtExpires: Date.now() + 50 * 864e5, region: 'eu', renewed: Date.now() })]]);
-  const relayEnv = { EWELINK_APP_ID: 'APPIDTEST', EWELINK_APP_SECRET: 'secret-test', ACCESS_KEY: RAD_KEY, TOKENS: { get: async (k, t) => (fakeKv.has(k) ? (t === 'json' ? JSON.parse(fakeKv.get(k)) : fakeKv.get(k)) : null), put: async (k, v) => { fakeKv.set(k, v); } } };
+  // `boiler`: the boiler rule's last decision, as the relay keeps it (the rule itself is tested in the unit tests).
+  if (boiler) fakeKv.set('boiler', JSON.stringify(boiler));
+  const relayEnv = { EWELINK_APP_ID: 'APPIDTEST', EWELINK_APP_SECRET: 'secret-test', ACCESS_KEY: RAD_KEY, ...(boiler ? { GOOGLE_CLIENT_ID: 'cid', GOOGLE_CLIENT_SECRET: 'gs', NEST_PROJECT_ID: 'proj' } : {}), TOKENS: { get: async (k, t) => (fakeKv.has(k) ? (t === 'json' ? JSON.parse(fakeKv.get(k)) : fakeKv.get(k)) : null), put: async (k, v) => { fakeKv.set(k, v); } } };
   const relay = makeRelay({
     gap: 0,
     fetch: async (url, opts = {}) => {
