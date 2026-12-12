@@ -50,3 +50,15 @@ SonoffLAN sets a temperature by sending the current mode's target key, and chang
 - A Worker on the free plan is that, at no cost, with nothing at home switched on. The panel already uses one for Fuse. Its KV store keeps the rotating eWeLink sign-in. A Cron Trigger renews it.
 - The MCP part is written by hand: stateless Streamable HTTP, JSON answers (no event stream), `initialize`, `tools/list`, `tools/call` and `ping`. A single file can then be pasted into Cloudflare's editor with no build step. The secret is in the address because the connector has no other way to send one without an OAuth server.
 - The other free route was Home Assistant, with SonoffLAN or a Zigbee dongle and its built-in MCP server. It needs an always-on computer and a public HTTPS address, which the panel was built to avoid.
+
+## Added 12 December 2026: the boiler, through the Nest
+
+- The TRVZBs can't switch a boiler. The panel's owner already has a Nest Learning Thermostat on the boiler (through its Heat Link), and the panel already uses Google's Smart Device Management API for it. So the relay changes the Nest's heat setpoint: 25° while any radiator reports `workState` "1" (heating), 16° when none does. This costs nothing and needs no wiring. The free alternative was a Sonoff MINI-ZBD dry-contact relay (about £14) wired in parallel with the Heat Link's terminals 2 and 3, plus an electrician.
+- **Command:** `sdm.devices.commands.ThermostatTemperatureSetpoint.SetHeat` with `heatCelsius`. It only works in HEAT mode, and every Set* command is refused in Eco ([Google: ThermostatTemperatureSetpoint](https://developers.google.com/nest/device-access/traits/device/thermostat-temperature-setpoint)). So the relay leaves the Nest alone when it is off or in Eco, and says so.
+- **Limits** ([Google: Device Access limits](https://developers.google.com/nest/device-access/project/limits)):
+  - `devices.get`: 10 a minute per project and user.
+  - Each trait command: 5 a minute per device.
+  - A thermostat: 5 commands a minute or 100 an hour, shared across projects.
+  - The rule reads the Nest every 2 minutes and sends a command only when the target has to change.
+- **Sign-in:** the relay signs in through Google's partner-connection page for the same Device Access project and OAuth client as the panel, with its own redirect URI (`/nest/callback`). A refresh token from an app left in "Testing" lasts 7 days, which is why docs/google.md says to publish the app.
+

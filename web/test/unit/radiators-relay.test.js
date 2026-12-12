@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// The radiators relay a user deploys on Cloudflare (relay/radiators-relay.js), run here against a fake eWeLink
-// and a fake KV store: signing as eWeLink documents, connecting, renewing the sign-in, what the panel and
-// Claude (MCP) can read and change, and what it refuses.
+// The radiators relay a user deploys on Cloudflare (relay/radiators-relay.js), run here against a fake eWeLink,
+// a fake Google (the Nest) and a fake KV store: signing as eWeLink documents, connecting, renewing the sign-in,
+// what the panel and Claude (MCP) can read and change, what it refuses, and the boiler rule.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeRelay, sign, parseRadiator, pick, changeFor, describe } from '../../../relay/radiators-relay.js';
+import { makeRelay, sign, parseRadiator, pick, changeFor, describe, decide, boilerConfig, boilerWords, BOILER } from '../../../relay/radiators-relay.js';
 
 const PANEL = 'https://anginsemilir.github.io';
 const RELAY = 'https://radiators-relay.example.workers.dev';
@@ -379,4 +379,241 @@ test('nothing else is answered', async () => {
   assert.equal(home.status, 200);
   assert.doesNotMatch(await home.text(), new RegExp(KEY), 'the front page never shows the key');
   assert.equal(toEwelink().length, 0);
+});
+
+// ---------- The boiler, through the Nest ----------
+
+const rad = (name, heating, online = true) => ({ name, heating, online });
+const cfg0 = boilerConfig({});
+
+test('the boiler rule: on while any radiator heats, off when none does, never flicking on and off', () => {
+  const t0 = 1_800_000_000_000;
+  let { state, target } = decide([rad('Kitchen', true), rad('Hall', false)], { enabled: true }, cfg0, t0);
+  assert.equal(target, 25);
+  assert.deepEqual([state.calling, state.demand, state.since], [true, ['Kitchen'], t0]);
+
+  // Kitchen warm one minute later: it stays on (at least 4 minutes)…
+  ({ state, target } = decide([rad('Kitchen', false)], state, cfg0, t0 + 60e3));
+  assert.deepEqual([state.calling, state.held, target], [true, true, 25]);
+  assert.match(boilerWords(state), /on for a few more minutes/);
+  // …then goes off.
+  ({ state, target } = decide([rad('Kitchen', false)], state, cfg0, t0 + 5 * 60e3));
+  assert.deepEqual([state.calling, target, state.since], [false, 16, t0 + 5 * 60e3]);
+  assert.equal(boilerWords(state), 'Boiler off: no radiator needs heat.');
+  // A room wants heat a minute later: it waits out its 4-minute rest.
+  ({ state, target } = decide([rad('Hall', true)], state, cfg0, t0 + 6 * 60e3));
+  assert.deepEqual([state.calling, target], [false, 16]);
+  assert.match(boilerWords(state), /Boiler off: Hall wants heat, so it starts in a few minutes/);
+  ({ state, target } = decide([rad('Hall', true), rad('Kitchen', true)], state, cfg0, t0 + 9 * 60e3));
+  assert.deepEqual([state.calling, target], [true, 25]);
+  assert.equal(boilerWords(state), 'Boiler on: Hall and Kitchen are heating.');
+
+  // An offline radiator never starts it; with BOILER_CALLERS, only the rooms named do.
+  assert.equal(decide([rad('Kitchen', true, false)], { enabled: true }, cfg0).target, 16);
+  const only = boilerConfig({ BOILER_CALLERS: 'Living room, kitchen' });
+  assert.equal(decide([rad('Hall', true)], { enabled: true }, only).target, 16);
+  assert.equal(decide([rad('Kitchen', true)], { enabled: true }, only).target, 25);
+  // Turned off: it does nothing.
+  assert.equal(decide([rad('Kitchen', true)], { enabled: false }, cfg0).target, null);
+});
+
+test('the boiler rule when the radiators can\'t be read: as it was, then after 15 minutes a plain thermostat', () => {
+  const t0 = 1_800_000_000_000;
+  let { state, target } = decide(null, { enabled: true, calling: true, since: t0 - 60e3, demand: ['Kitchen'] }, cfg0, t0);
+  assert.deepEqual([target, state.calling, state.failSince, state.fallback], [null, true, t0, false]);
+  assert.match(boilerWords(state), /couldn't be read just now, so the boiler stays on/);
+  ({ state, target } = decide(null, state, cfg0, t0 + 16 * 60e3));
+  assert.deepEqual([target, state.fallback, state.calling], [19, true, false]);
+  assert.match(boilerWords(state), /plain thermostat at 19°C/);
+  // Back: straight to the rule again, without waiting out a rest.
+  ({ state, target } = decide([rad('Kitchen', true)], state, cfg0, t0 + 17 * 60e3));
+  assert.deepEqual([target, state.fallback, state.failSince, state.calling], [25, false, 0, true]);
+});
+
+test('the boiler rule\'s settings: the worker\'s variables, within sensible bounds', () => {
+  assert.deepEqual([cfg0.onC, cfg0.offC, cfg0.fallbackC, cfg0.callers], [25, 16, 19, []]);
+  const c = boilerConfig({ BOILER_ON_C: '24', BOILER_OFF_C: '15.5', BOILER_FALLBACK_C: 'warm', BOILER_CALLERS: ' Lounge ,, Kitchen ' });
+  assert.deepEqual([c.onC, c.offC, c.fallbackC, c.callers], [24, 15.5, 19, ['lounge', 'kitchen']]);
+  assert.equal(boilerConfig({ BOILER_ON_C: '60' }).onC, BOILER.onC);
+  assert.match(boilerWords({ enabled: false }), /Nest runs the boiler by itself/);
+});
+
+// A fake Google (sign-in and the Nest) to go with the fake eWeLink.
+const NEST = 'enterprises/proj-1/devices/stat-1';
+function fakeNest(over = {}) {
+  const nest = { mode: 'HEAT', eco: 'OFF', heatC: 20.5, ambientC: 19.2, hvac: 'OFF', sets: [], tokens: 0, ...over };
+  answers['/token'] = (c) => {
+    const p = new URLSearchParams(c.body);
+    if (p.get('grant_type') === 'authorization_code') return { access_token: 'g-at-1', expires_in: 3599, refresh_token: 'g-rt-1', scope: 'https://www.googleapis.com/auth/sdm.service' };
+    nest.tokens++;
+    return nest.revoked ? new Response(JSON.stringify({ error: 'invalid_grant' }), { status: 400 }) : { access_token: `g-at-r${nest.tokens}`, expires_in: 3599 };
+  };
+  answers['/v1/enterprises/proj-1/devices'] = () => ({ devices: [{ name: 'enterprises/proj-1/devices/cam-1', type: 'sdm.devices.types.DOORBELL' }, { name: NEST, type: 'sdm.devices.types.THERMOSTAT', parentRelations: [{ displayName: 'Hallway' }] }] });
+  answers[`/v1/${NEST}`] = () => ({ name: NEST, type: 'sdm.devices.types.THERMOSTAT', parentRelations: [{ displayName: 'Hallway' }], traits: {
+    'sdm.devices.traits.ThermostatMode': { mode: nest.mode }, 'sdm.devices.traits.ThermostatEco': { mode: nest.eco },
+    'sdm.devices.traits.ThermostatTemperatureSetpoint': { heatCelsius: nest.heatC }, 'sdm.devices.traits.Temperature': { ambientTemperatureCelsius: nest.ambientC },
+    'sdm.devices.traits.ThermostatHvac': { status: nest.hvac } } });
+  answers[`/v1/${NEST}:executeCommand`] = (c) => { const b = JSON.parse(c.body); nest.sets.push(b); nest.heatC = b.params.heatCelsius; return {}; };
+  return nest;
+}
+const googleEnv = () => Object.assign(env, { GOOGLE_CLIENT_ID: 'cid.apps.googleusercontent.com', GOOGLE_CLIENT_SECRET: 'gsecret', NEST_PROJECT_ID: 'proj-1' });
+const toGoogle = () => sent.filter((c) => /googleapis\.com$/.test(c.url.host));
+const runTrigger = () => relay.scheduled({}, env, { waitUntil() {} });
+const boilerState = () => JSON.parse(kv.m.get('boiler') || '{}');
+
+test('Connect Nest: only with the key, through Google\'s Nest device screen, back here, kept, and the thermostat shown', async () => {
+  googleEnv(); fakeNest();
+  assert.equal((await ask('/nest/login?key=nope', { origin: null, key: null })).status, 404);
+  const r = await ask(`/nest/login?key=${KEY}`, { origin: null, key: null });
+  assert.equal(r.status, 302);
+  const u = new URL(r.headers.get('location'));
+  assert.equal(u.origin + u.pathname, 'https://nestservices.google.com/partnerconnections/proj-1/auth');
+  assert.equal(u.searchParams.get('client_id'), 'cid.apps.googleusercontent.com');
+  assert.equal(u.searchParams.get('redirect_uri'), `${RELAY}/nest/callback`);
+  assert.equal(u.searchParams.get('scope'), 'https://www.googleapis.com/auth/sdm.service');
+  assert.deepEqual([u.searchParams.get('access_type'), u.searchParams.get('prompt'), u.searchParams.get('response_type')], ['offline', 'consent', 'code']);
+
+  assert.equal((await ask('/nest/callback?code=x&state=1700000000000.AAAAAAAAAAAAAAAAAAAAAAAA', { origin: null, key: null })).status, 400);
+  const back = await ask(`/nest/callback?code=g-code&state=${u.searchParams.get('state')}`, { origin: null, key: null });
+  assert.equal(back.status, 200);
+  assert.match(await back.text(), /Nest connected.*Found <b>Hallway<\/b>: 19\.2° now, set to 20\.5°/s);
+  const ex = toGoogle()[0];
+  assert.equal(ex.url.href, 'https://oauth2.googleapis.com/token');
+  assert.deepEqual(Object.fromEntries(new URLSearchParams(ex.body)), { code: 'g-code', client_id: 'cid.apps.googleusercontent.com', client_secret: 'gsecret', redirect_uri: `${RELAY}/nest/callback`, grant_type: 'authorization_code' });
+  assert.equal(JSON.parse(kv.m.get('google')).rt, 'g-rt-1');
+  assert.equal(toGoogle().at(-1).headers.Authorization, 'Bearer g-at-1');
+});
+
+test('the setup page: what the boiler needs, the Nest as it is, and a button that turns the rule on and off', async () => {
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  let html = await (await ask(`/setup?key=${KEY}`, { origin: null, key: null })).text();
+  assert.match(html, /It needs <code>GOOGLE_CLIENT_ID<\/code>, <code>GOOGLE_CLIENT_SECRET<\/code>, <code>NEST_PROJECT_ID<\/code>/);
+  assert.match(html, new RegExp(`${RELAY}/nest/callback`));
+
+  googleEnv(); const nest = fakeNest();
+  html = await (await ask(`/setup?key=${KEY}`, { origin: null, key: null })).text();
+  assert.match(html, /Nest: <b>not connected yet<\/b>/);
+  await kv.put('google', JSON.stringify({ rt: 'g-rt-1' }));
+  html = await (await ask(`/setup?key=${KEY}`, { origin: null, key: null })).text();
+  assert.match(html, /Nest: <span class="ok"><b>connected<\/b><\/span>: Hallway, 19\.2° now, set to 20\.5°, heat/);
+  assert.match(html, /Boiler rule: off/);
+  assert.equal(nest.sets.length, 0, 'looking changes nothing');
+
+  // A form post with the wrong key does nothing.
+  const post = (body) => relay.fetch(new Request(`${RELAY}/boiler`, { method: 'POST', body: new URLSearchParams(body) }), env);
+  assert.equal((await post({ key: 'nope', on: '1' })).status, 404);
+  assert.equal(kv.m.get('boiler'), undefined);
+
+  // On: it runs straight away (the living room is heating in the fake eWeLink) and turns the Nest up.
+  let r = await post({ key: KEY, on: '1' });
+  assert.equal(r.status, 303);
+  assert.equal(r.headers.get('location'), `/setup?key=${KEY}`);
+  assert.deepEqual(nest.sets, [{ command: 'sdm.devices.commands.ThermostatTemperatureSetpoint.SetHeat', params: { heatCelsius: 25 } }]);
+  assert.deepEqual([boilerState().enabled, boilerState().calling, boilerState().demand], [true, true, ['Living room']]);
+  html = await (await ask(`/setup?key=${KEY}`, { origin: null, key: null })).text();
+  assert.match(html, /Boiler rule: on.<\/b> Boiler on: Living room is heating\./);
+
+  // Off: the Nest goes back to being a plain thermostat.
+  r = await post({ key: KEY, on: '0' });
+  assert.deepEqual(nest.sets.at(-1).params, { heatCelsius: 19 });
+  assert.equal(boilerState().enabled, false);
+});
+
+test('the trigger runs the rule every time: the Nest is changed only when it has to be, and KV written only when something changed', async () => {
+  googleEnv(); const nest = fakeNest({ heatC: 16 });
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  await kv.put('google', JSON.stringify({ rt: 'g-rt-1' }));
+  // Not turned on: the trigger leaves the Nest alone.
+  await runTrigger();
+  assert.equal(nest.sets.length, 0);
+  assert.equal(toGoogle().length, 0);
+
+  await kv.put('boiler', JSON.stringify({ enabled: true }));
+  let puts = 0; const put = kv.put; kv.put = async (k, v) => { if (k === 'boiler') puts++; return put.call(kv, k, v); };
+  await runTrigger();
+  assert.deepEqual(nest.sets.map((x) => x.params.heatCelsius), [25], 'Living room is heating');
+  assert.equal(puts, 1);
+  await runTrigger();
+  await runTrigger();
+  assert.equal(nest.sets.length, 1, 'already at 25: nothing sent');
+  assert.equal(puts, 1, 'nothing changed: nothing written');
+
+  // Somebody turns the Nest down by hand: the next run puts it back.
+  nest.heatC = 18;
+  await runTrigger();
+  assert.deepEqual(nest.sets.map((x) => x.params.heatCelsius), [25, 25]);
+
+  // The Nest is switched off (summer) or in Eco: left alone, and the setup page says why.
+  nest.mode = 'OFF'; nest.heatC = 18;
+  await runTrigger();
+  assert.equal(nest.sets.length, 2);
+  assert.match(boilerState().problem, /The Nest is off, so the boiler rule leaves it alone/);
+  nest.mode = 'HEAT'; nest.eco = 'MANUAL_ECO';
+  await runTrigger();
+  assert.equal(nest.sets.length, 2);
+  assert.match(boilerState().problem, /in Eco/);
+  kv.put = put;
+});
+
+test('the trigger: no radiator heating → down to 16°; eWeLink down for 15 minutes → a plain thermostat; Google sign-in gone → said', async () => {
+  googleEnv(); const nest = fakeNest({ heatC: 25 });
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  await kv.put('google', JSON.stringify({ rt: 'g-rt-1' }));
+  answers['/v2/device/thing'] = () => ({ error: 0, msg: '', data: { thingList: things().map((t) => ({ ...t, itemData: { ...t.itemData, params: { ...t.itemData.params, workState: '0' } } })), total: 4 } });
+  await kv.put('boiler', JSON.stringify({ enabled: true, calling: true, since: Date.now() - 10 * 60e3, demand: ['Kitchen'] }));
+  await runTrigger();
+  assert.deepEqual(nest.sets.map((x) => x.params.heatCelsius), [16]);
+  assert.equal(boilerState().calling, false);
+
+  // eWeLink stops answering: the Nest stays as it is at first…
+  answers['/v2/device/thing'] = () => ({ error: 500, msg: 'oops', data: {} });
+  relay = makeRelay();
+  await runTrigger();
+  assert.equal(nest.sets.length, 1);
+  assert.ok(boilerState().failSince > 0);
+  // …and after 15 minutes it becomes a plain thermostat at 19°.
+  await kv.put('boiler', JSON.stringify({ ...boilerState(), failSince: Date.now() - 16 * 60e3 }));
+  await runTrigger();
+  assert.deepEqual(nest.sets.map((x) => x.params.heatCelsius), [16, 19]);
+  assert.equal(boilerState().fallback, true);
+
+  // Google's sign-in revoked (once the saved access token has run out): nothing changes, and it says how to fix it.
+  relay = makeRelay();
+  nest.revoked = true;
+  await kv.put('google', JSON.stringify({ rt: 'g-rt-1', device: NEST }));
+  answers['/v2/device/thing'] = () => ({ error: 0, msg: '', data: { thingList: things(), total: 4 } });
+  await runTrigger();
+  assert.match(boilerState().problem, /Couldn't reach the Nest: Google ended the Nest sign-in.*Connect Nest again/);
+});
+
+test('a fresh worker (as the trigger often is) reuses the Google token and the thermostat it found, instead of asking again', async () => {
+  googleEnv(); const nest = fakeNest({ heatC: 16 });
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  await kv.put('google', JSON.stringify({ rt: 'g-rt-1' }));
+  await kv.put('boiler', JSON.stringify({ enabled: true }));
+  await runTrigger();
+  assert.equal(nest.tokens, 1);
+  assert.deepEqual([JSON.parse(kv.m.get('google')).at, JSON.parse(kv.m.get('google')).device], ['g-at-r1', NEST]);
+  const lists = () => sent.filter((c) => c.url.pathname === '/v1/enterprises/proj-1/devices').length;
+  assert.equal(lists(), 1);
+  relay = makeRelay();
+  await runTrigger();
+  assert.equal(nest.tokens, 1, 'the saved token was still good');
+  assert.equal(lists(), 1, 'the saved thermostat was used');
+  assert.equal(JSON.parse(kv.m.get('google')).rt, 'g-rt-1', 'the sign-in itself is kept');
+});
+
+test('the panel and Claude are told what the boiler is doing', async () => {
+  googleEnv(); fakeNest({ heatC: 16 });
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  await kv.put('google', JSON.stringify({ rt: 'g-rt-1' }));
+  let body = await (await ask('/radiators')).json();
+  assert.deepEqual(body.boiler, { enabled: false, calling: false, demand: [], fallback: false, words: 'Boiler rule off: the Nest runs the boiler by itself, like a normal thermostat.' });
+
+  await kv.put('boiler', JSON.stringify({ enabled: true }));
+  await runTrigger();
+  body = await (await ask('/radiators')).json();
+  assert.deepEqual(body.boiler, { enabled: true, calling: true, demand: ['Living room'], fallback: false, words: 'Boiler on: Living room is heating.' });
+  const list = (await (await mcp({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_radiators', arguments: {} } })).json()).result.content[0].text;
+  assert.match(list, /^Boiler on: Living room is heating\.\nDining room:/);
 });

@@ -34,7 +34,7 @@ You'll need the eWeLink account your radiators are in, and a free Cloudflare acc
 3. Open [relay/radiators-relay.js](../relay/radiators-relay.js) on GitHub and press **Copy raw file** (the two squares, top right). In Cloudflare's editor, select everything, paste, then **Deploy**.
 4. Note the worker's address, like `https://radiators-relay.yourname.workers.dev`.
 5. **Somewhere to keep the sign-in:** **Storage & Databases → KV → Create**. Name it `radiators` → **Create**. Then go back to the worker → **Settings → Bindings → Add → KV namespace**. Set the variable name to `TOKENS` and the namespace to `radiators` → **Add** (or **Deploy**).
-6. **A daily check-up:** worker → **Settings → Trigger events → Add → Cron triggers**. Enter `17 4 * * *` (every day at 04:17 UTC) → **Add**. This keeps the eWeLink sign-in fresh even if nothing uses the radiators for weeks.
+6. **A regular check-up:** worker → **Settings → Trigger events → Add → Cron triggers**. Enter `*/2 * * * *` (every 2 minutes) → **Add**. It keeps the eWeLink sign-in fresh even if nothing uses the radiators for weeks. It also runs the boiler rule, if you use it (*The boiler*, below). Without the boiler rule, once a day is enough: `17 4 * * *`.
 
 ### 3. Create your eWeLink app and give the relay its secrets
 
@@ -76,9 +76,67 @@ Claude gets three tools:
 
 Claude normally asks before it uses a connector's tool, and you can change that in its settings. On Claude's free plan you can add one custom connector.
 
+## The boiler: let the radiators run it, through your Nest (free)
+
+On its own, a radiator valve can only shut its radiator. It can't start the boiler, so a cold room waits until the Nest's room is cold too. The boiler rule fixes that with no wiring and nothing to buy:
+
+- **Every 2 minutes, the relay checks the radiators.** While any of them is heating, it sets your Nest to **25°**, so the Nest calls for heat and the boiler fires. Once none is, it sets the Nest back to **16°**.
+- **The boiler only runs when a room needs heat,** and every room with a valve can start it, not just the Nest's room.
+- **It doesn't flick on and off.** Once the boiler is on, it stays on for at least 4 minutes, and once it's off, it rests for at least 4.
+
+The panel's Radiators pop-up shows what it's doing (*Boiler on: Kitchen and Living room are heating*), and so does Claude.
+
+### Before you turn it on
+
+In the Google Home or Nest app:
+
+- **Delete the Nest's schedule, and turn off Auto-Schedule.** The relay now sets the Nest. A schedule would fight it, and Auto-Schedule would learn from it.
+- **Turn off Eco**, including Home/Away Assist's automatic Eco. Eco blocks changes.
+
+In the eWeLink app:
+
+- **Your heating schedule now lives on the radiators.** Give each TRVZB the schedule you want, in Auto mode: for example 20.5° from 5am to 8pm and 16° overnight in the rooms you use.
+
+In the house:
+
+- **The Nest's own room needs a valve.** The Nest no longer keeps its room at a set temperature, so its radiator needs a TRVZB (or an ordinary TRV) to stop the room overheating.
+- **Rooms without a TRVZB only get heat while another radiator is calling** (upstairs, for now). Check the bedrooms stay warm enough, especially at night. If they don't, put a TRVZB up there too.
+
+### Set it up (about 10 minutes)
+
+It uses the Google sign-in you already made for the panel (docs/google.md).
+
+1. **Google Cloud → APIs & Services → Credentials →** your panel's OAuth client **→ Authorised redirect URIs → Add URI**. Enter your worker's address followed by `/nest/callback`, like `https://radiators-relay.yourname.workers.dev/nest/callback` → **Save**.
+2. **Cloudflare → your worker → Settings → Variables and Secrets → Add**. Add three, each as a **Secret**, then **Deploy**:
+   - `GOOGLE_CLIENT_ID`: the panel's client ID
+   - `GOOGLE_CLIENT_SECRET`: the panel's client secret
+   - `NEST_PROJECT_ID`: the panel's Device Access project ID
+
+   They're in ⚙ → Google on the panel.
+3. Make sure the **Cron trigger** is `*/2 * * * *` (step 2.6).
+4. Open the relay's **setup page** → **Connect Nest**. Sign in with the Google account your Nest is in. On Google's device screen, **keep ticked everything the panel uses** (at least the thermostat). It's the same Device Access project, so anything you untick there disappears from the panel too.
+5. Setup page → **Turn the boiler rule on**. It runs straight away, and the page shows what it did.
+
+**Settings you can change**, as *Text* variables on the worker:
+
+- `BOILER_ON_C` (default 25)
+- `BOILER_OFF_C` (default 16): this also keeps the Nest's room at least that warm
+- `BOILER_FALLBACK_C` (default 19)
+- `BOILER_CALLERS`: only these radiators can start the boiler. Use their names, separated by commas, like `Living room, Kitchen`.
+
+### What happens when something goes wrong
+
+- **eWeLink can't be read:** the boiler stays as it was for now. After 15 minutes, the Nest becomes a plain thermostat at 19° (`BOILER_FALLBACK_C`) until the radiators are back.
+- **Google or the Nest can't be reached:** the Nest keeps the last temperature it was set to (25° or 16°). The setup page says what's wrong.
+- **The Nest is set to Off** (for the summer) **or Eco:** the rule leaves it alone.
+- **Someone changes the Nest by hand:** the rule puts it back within 2 minutes. Change the radiators instead.
+- **To stop using it:** setup page → **Turn the boiler rule off**. The Nest goes back to 19° as a plain thermostat. Then give it its schedule back.
+- **eWeLink's "heating" status is what starts the boiler,** so watch the first few days. If a valve shows **Heating** when its room is warm, the boiler keeps running for it. You can leave that room out with `BOILER_CALLERS`.
+
 ## Limits and upkeep
 
-- **50,000 calls a month.** That's the limit for eWeLink's free developer app. The relay reuses each answer for 30 seconds, and the panel checks every 5 minutes, which comes to about 9,000 calls a month. Asking Claude adds a few each time. If the limit runs out, the panel and Claude say so until the next month starts.
+- **50,000 calls a month.** That's the limit for eWeLink's free developer app. The relay reuses each answer for 30 seconds, and the panel checks every 5 minutes, which comes to about 9,000 calls a month. The boiler rule, every 2 minutes, adds about 21,600, so about 31,000 in all. Asking Claude adds a few each time. If the limit runs out, the panel and Claude say so until the next month starts, and the Nest becomes a plain thermostat.
+- **Google's limits are generous for this.** A thermostat can be changed 100 times an hour, and the rule only changes it when the boiler should go on or off. The relay also saves to its KV store only when something has changed, well within the free plan's 1,000 writes a day.
 - **The sign-in renews itself.** eWeLink's sign-in lasts 30 days and the relay renews it a week before it ends. The daily trigger does this even when nothing has used it. If it ever lapses (for example the trigger was removed and nothing used it for 60 days), the panel says so. Open the setup page and press **Connect eWeLink** again.
 - **The eWeLink app lasts a year.** eWeLink says an app made with a personal developer account is valid for one year and doesn't renew by itself. Put a reminder in your calendar. When it runs out, check the app in eWeLink's console, or make a new one with the same Redirect URL. Then update `EWELINK_APP_ID` and `EWELINK_APP_SECRET` and press **Connect eWeLink** again.
 

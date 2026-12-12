@@ -209,11 +209,12 @@ export function buildPanel(root, on) {
 function buildRadiators(on) {
   const rd = {};
   rd.sub = h('div', { class: 'st-sub' });
+  rd.boiler = h('div', { class: 'rd-boiler hidden', role: 'status' });
   rd.rows = h('div', { class: 'rd-rows' });
   rd.msg = h('div', { class: 'st-msg', role: 'status' });
   const close = h('button', { class: 'st-close', 'aria-label': 'Close' }, icon('close'));
   close.addEventListener('click', () => on.radClose?.());
-  rd.card = h('div', { class: 'st-card rd-card' }, close, h('h2', {}, 'Radiators'), rd.sub, rd.rows, rd.msg,
+  rd.card = h('div', { class: 'st-card rd-card' }, close, h('h2', {}, 'Radiators'), rd.sub, rd.boiler, rd.rows, rd.msg,
     h('p', { class: 'st-note' }, 'Changing a temperature puts that radiator on ', h('b', {}, 'Manual'), ', so it stops following its schedule. Tap ',
       h('b', {}, 'Schedule'), ' to put it back. ', h('b', {}, 'Off'), ' only keeps the room from getting very cold.'));
   rd.sheet = h('div', { class: 'stats-sheet rads-sheet hidden', id: 'radiators', role: 'dialog', 'aria-label': 'Radiators' }, rd.card);
@@ -251,6 +252,10 @@ export function renderRadiators(r, data, st = {}, { pending = {}, busy = {}, loa
   const rd = r.rads;
   const list = data?.list || [];
   rd.sub.textContent = data?.at ? `From eWeLink · updated ${ago(data.at, now)}` : 'From eWeLink';
+  const b = data?.boiler;
+  rd.boiler.classList.toggle('hidden', !b?.enabled);
+  rd.boiler.classList.toggle('on', !!b?.calling);
+  rd.boiler.replaceChildren(...(b?.enabled ? [b.calling ? icon('flame') : '', b.words || (b.calling ? 'Boiler on' : 'Boiler off')] : []));
   if (!list.length) {
     rd.rows.replaceChildren(h('div', { class: 'st-empty' }, loading ? 'Asking eWeLink…' : st?.error ? '' : data ? 'eWeLink didn\'t list any radiator valves. The relay\'s setup page shows what it did list (docs/radiators.md).' : 'Asking eWeLink…'));
   } else {
@@ -912,8 +917,10 @@ export function renderTiles(r, st, s, now, tz = DEFAULT_TZ, bright = null, fuse 
   setDot(r.tIndoor.dot, rads ? (nest || s.google.thermostatId ? worst(st.status.thermostat, st.status.radiators) : st.status.radiators) : st.status.thermostat);
   r.tIndoor.label.textContent = !nest && rads ? 'Radiators' : 'Indoor';
   const radsOn = (x) => (x.heating ? `${x.heating}/${x.total} rads on` : `${x.total} rad${x.total === 1 ? '' : 's'} idle`);
+  // When the radiators run the boiler through the Nest, the Nest's target is just a switch (25° or 16°): not shown.
+  const ruled = !!(rads && st.radiators?.boiler?.enabled);
   if (nest) {
-    r.tIndoor.value.replaceChildren(`${t.tempC.toFixed(1)}°`, t.setpointC != null ? h('small', {}, `→ ${round1(t.setpointC)}°`) : '');
+    r.tIndoor.value.replaceChildren(`${t.tempC.toFixed(1)}°`, t.setpointC != null && !ruled ? h('small', {}, `→ ${round1(t.setpointC)}°`) : '');
     const doing = t.hvac === 'HEATING' ? 'Heating' : t.hvac === 'COOLING' ? 'Cooling' : t.eco ? 'Eco' : t.mode === 'OFF' ? 'Off' : 'Idle';
     const state = t.hvac === 'HEATING' ? h('span', { class: 'heat' }, icon('flame'), doing) : doing;
     const after = rads?.total ? ` · ${radsOn(rads)}` : t.name ? ` · ${t.name}` : '';

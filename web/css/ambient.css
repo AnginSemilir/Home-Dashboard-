@@ -660,6 +660,9 @@ svg { display: block; }
 /* ---------- Radiators (Sonoff TRVZB): the pop-up from the Indoor tile ---------- */
 .rd-card { width: min(52em, 94vw); }
 .rd-rows { margin-top: 0.6em; }
+.rd-boiler { margin-top: 0.5em; padding: 0.45em 0.75em; border-radius: 10px; background: var(--card-2); color: var(--muted); font-size: 0.95em; display: flex; align-items: center; gap: 0.4em; }
+.rd-boiler.on { color: var(--text); font-weight: 600; }
+.rd-boiler svg { width: 1.1em; height: 1.1em; flex: none; color: var(--heat); }
 .rd-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; column-gap: 1.1em; padding: 0.55em 0; border-top: 1px solid var(--line); }
 .rd-row:first-child { border-top: 0; }
 .rd-row.busy { opacity: 0.6; }
