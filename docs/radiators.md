@@ -76,6 +76,8 @@ Claude gets five tools:
 - **get_radiator_schedule**: a valve's weekly schedule, day by day;
 - **set_radiator_schedule**: replace some days of it (*"make the kitchen 21 from 6 to 8 every evening"*). The relay reads the schedule first, leaves the other days alone, and reads it back to check it was kept. The answer shows it before and after.
 
+eWeLink sometimes reports an error (4002) for a change that went through. The relay checks what the radiator is really set to before telling you it failed.
+
 Claude normally asks before it uses a connector's tool, and you can change that in its settings. On Claude's free plan you can add one custom connector.
 
 ## The boiler: let the radiators run it, through your Nest (free)
