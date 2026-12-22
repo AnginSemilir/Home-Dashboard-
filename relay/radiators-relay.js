@@ -38,7 +38,10 @@ const LIST_FRESH = 30e3; // reuse eWeLink's answer for 30 s: the free app allows
 const GAP = 600; // ms between calls when changing several radiators (eWeLink asks for 500 ms or more)
 const STATE_LIFE = 15 * 60e3; // how long a Connect eWeLink link stays valid
 export const MIN_C = 4, MAX_C = 35;
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
+const TIMEOUT = 15e3; // give up on eWeLink or Google after this long, rather than hang
+const HEARTBEAT = 10 * 60e3; // save that the boiler rule ran at least this often (144 KV writes a day, of 1,000)
+const STALE = 30 * 60e3; // …so that if it hasn't for this long, the timer has stopped, and the panel says so
 
 // The boiler, through the Nest.
 const SDM = 'https://smartdevicemanagement.googleapis.com/v1';
@@ -77,15 +80,17 @@ const andList = (names) => (names.length < 2 ? names.join('') : `${names.slice(0
 export function decide(list, st, cfg, now = Date.now()) {
   const s = { enabled: false, calling: false, since: 0, failSince: 0, fallback: false, demand: [], ...st };
   if (!s.enabled) return { state: s, target: null };
-  if (!list) {
-    // The radiators can't be read. For a while, carry on as before; then the Nest becomes a plain thermostat.
+  const callers = (list || []).filter((r) => !cfg.callers.length || cfg.callers.includes(r.name.toLowerCase()));
+  if (!callers.some((r) => r.online)) {
+    // The radiators can't be read, or all are offline (the Zigbee bridge is down): nobody could ask for heat, which
+    // is not the same as nobody wanting it. For a while, carry on as before; then the Nest becomes a plain thermostat.
     const failSince = s.failSince || now;
     const fallback = now - failSince >= cfg.fallbackAfter;
     const state = { ...s, failSince, fallback };
     if (fallback) Object.assign(state, { calling: false, demand: [], since: s.fallback ? s.since : now });
     return { state, target: fallback ? cfg.fallbackC : null };
   }
-  const demand = list.filter((r) => r.online && r.heating && (!cfg.callers.length || cfg.callers.includes(r.name.toLowerCase()))).map((r) => r.name);
+  const demand = callers.filter((r) => r.online && r.heating).map((r) => r.name);
   let calling = demand.length > 0;
   const held = !s.fallback && calling !== s.calling && s.since && now - s.since < (s.calling ? cfg.minOn : cfg.minOff);
   if (held) calling = s.calling;
@@ -94,10 +99,11 @@ export function decide(list, st, cfg, now = Date.now()) {
 }
 
 /** The rule's state in a sentence (the setup page, the panel and Claude all show it). */
-export function boilerWords(b, cfg = BOILER) {
+export function boilerWords(b, cfg = BOILER, now = Date.now()) {
   if (!b?.enabled) return 'Boiler rule off: the Nest runs the boiler by itself, like a normal thermostat.';
+  if (b.ran && now - b.ran > STALE) return `The boiler rule hasn't run for ${Math.round((now - b.ran) / 60e3)} minutes, so the Nest is staying where it was. Check the relay's Cron Trigger on Cloudflare.`;
   if (b.problem) return b.problem;
-  if (b.fallback) return `The radiators can't be read, so the Nest is a plain thermostat at ${fmt(cfg.fallbackC)}°C until they're back.`;
+  if (b.fallback) return `The radiators can't be read (or are all offline), so the Nest is a plain thermostat at ${fmt(cfg.fallbackC)}°C until they're back.`;
   if (b.failSince) return `The radiators couldn't be read just now, so the boiler stays ${b.calling ? 'on' : 'off'} for the moment. If it lasts 15 minutes, the Nest becomes a plain thermostat at ${fmt(cfg.fallbackC)}°C.`;
   if (b.calling) return b.demand?.length ? `Boiler on: ${andList(b.demand)} ${b.demand.length === 1 ? 'is' : 'are'} heating.` : 'Boiler on for a few more minutes (it runs at least 4 minutes at a time).';
   return b.held ? `Boiler off: ${andList(b.demand)} ${b.demand.length === 1 ? 'wants' : 'want'} heat, so it starts in a few minutes (it rests at least 4).` : 'Boiler off: no radiator needs heat.';
@@ -292,7 +298,8 @@ const MODE_WORDS = { schedule: 'back on its schedule', manual: 'on manual (holdi
 
 // ---------- The worker ----------
 /** The worker. `fetch` and `gap` can be swapped in tests (the panel's browser tests run it against a fake eWeLink). */
-export function makeRelay({ fetch: http = (...a) => fetch(...a), gap = GAP } = {}) {
+export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP } = {}) {
+  const http = (url, opts = {}) => rawFetch(url, { ...opts, signal: AbortSignal.timeout(TIMEOUT) });
   let cached = null; // { at, list, others }: eWeLink's last answer, shared by the panel and Claude for LIST_FRESH
   let gAccess = null; // { token, exp }: Google's short-lived access token
   let nestName = null; // enterprises/…/devices/…: the thermostat, once found
@@ -338,7 +345,14 @@ export function makeRelay({ fetch: http = (...a) => fetch(...a), gap = GAP } = {
   async function session(env, { force = false } = {}) {
     const t = await loadTokens(env);
     if (!t?.at) throw new Problem(503, 'Not connected to eWeLink yet. Open the relay\'s setup page and press Connect eWeLink.');
-    return force || t.atExpires - Date.now() < RENEW_BEFORE ? renew(env, t) : t;
+    if (force) return renew(env, t);
+    if (t.atExpires - Date.now() >= RENEW_BEFORE) return t;
+    try {
+      return await renew(env, t);
+    } catch (e) {
+      if (t.atExpires > Date.now()) return t; // still good for days: use it, and renew next time
+      throw e;
+    }
   }
 
   /** A call to eWeLink with the sign-in; renews it once if eWeLink says it has expired. */
@@ -400,11 +414,11 @@ export function makeRelay({ fetch: http = (...a) => fetch(...a), gap = GAP } = {
   // --- The Nest (Google's Smart Device Management API) ---
   // The trigger often starts in a fresh worker, so the access token (an hour) and the thermostat's name are
   // kept with the sign-in in KV too: about one write an hour.
-  async function googleToken(env) {
-    if (gAccess && gAccess.exp > Date.now() + 60e3) return gAccess.token;
+  async function googleToken(env, { force = false } = {}) {
+    if (!force && gAccess && gAccess.exp > Date.now() + 60e3) return gAccess.token;
     const g = await env.TOKENS.get('google', 'json');
     if (!g?.rt) throw new Problem(503, 'The Nest isn\'t connected yet. Open the relay\'s setup page and press Connect Nest.');
-    if (g.at && g.exp > Date.now() + 60e3) {
+    if (!force && g.at && g.exp > Date.now() + 60e3) {
       gAccess = { token: g.at, exp: g.exp };
       return g.at;
     }
@@ -419,16 +433,18 @@ export function makeRelay({ fetch: http = (...a) => fetch(...a), gap = GAP } = {
       throw new Problem(502, `Google wouldn't renew the Nest sign-in (${j.error_description || j.error || res.status}).`);
     }
     gAccess = { token: j.access_token, exp: Date.now() + (j.expires_in || 3600) * 1000 };
-    await env.TOKENS.put('google', JSON.stringify({ ...g, at: gAccess.token, exp: gAccess.exp }));
+    try { await env.TOKENS.put('google', JSON.stringify({ ...g, at: gAccess.token, exp: gAccess.exp })); } catch { /* only saves asking again */ }
     return gAccess.token;
   }
 
   async function sdm(env, method, path, body) {
-    const res = await http(`${SDM}/${path}`, {
+    const send = async (token) => http(`${SDM}/${path}`, {
       method,
-      headers: { Authorization: `Bearer ${await googleToken(env)}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      headers: { Authorization: `Bearer ${token}`, ...(body ? { 'Content-Type': 'application/json' } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     });
+    let res = await send(await googleToken(env));
+    if (res.status === 401) res = await send(await googleToken(env, { force: true })); // the saved token was ended early
     const j = await res.json().catch(() => ({}));
     if (!res.ok) {
       if (res.status === 401) gAccess = null;
@@ -503,14 +519,19 @@ export function makeRelay({ fetch: http = (...a) => fetch(...a), gap = GAP } = {
     if (target != null) {
       try { state.problem = await setNest(env, target); } catch (e) { state.problem = `Couldn't reach the Nest: ${e.message}`; }
     }
-    if (boilerKey(state) !== boilerKey(before)) await env.TOKENS.put('boiler', JSON.stringify({ ...state, changed: Date.now() }));
+    const now = Date.now();
+    if (boilerKey(state) !== boilerKey(before) || now - (before.ran || 0) >= HEARTBEAT) {
+      // Turned off while this run was under way: leave it off.
+      if (!(await loadBoiler(env)).enabled) return { ...state, enabled: false };
+      await env.TOKENS.put('boiler', JSON.stringify({ ...state, changed: now, ran: now }));
+    }
     return state;
   }
 
   /** Turn the boiler rule on or off. Off: the Nest goes back to being a plain thermostat. */
   async function setBoiler(env, on) {
     const cfg = boilerConfig(env);
-    const b = { ...(await loadBoiler(env)), enabled: on, calling: false, since: 0, failSince: 0, fallback: false, held: false, demand: [], problem: '' };
+    const b = { ...(await loadBoiler(env)), enabled: on, calling: false, since: 0, failSince: 0, fallback: false, held: false, demand: [], problem: '', ran: 0 };
     await env.TOKENS.put('boiler', JSON.stringify({ ...b, changed: Date.now() }));
     if (on) return boilerStep(env);
     try { b.problem = await setNest(env, cfg.fallbackC); } catch (e) { b.problem = `Couldn't reach the Nest: ${e.message}`; }

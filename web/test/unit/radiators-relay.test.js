@@ -409,9 +409,9 @@ test('the boiler rule: on while any radiator heats, off when none does, never fl
   assert.equal(boilerWords(state), 'Boiler on: Hall and Kitchen are heating.');
 
   // An offline radiator never starts it; with BOILER_CALLERS, only the rooms named do.
-  assert.equal(decide([rad('Kitchen', true, false)], { enabled: true }, cfg0).target, 16);
+  assert.equal(decide([rad('Kitchen', true, false), rad('Hall', false)], { enabled: true }, cfg0).target, 16);
   const only = boilerConfig({ BOILER_CALLERS: 'Living room, kitchen' });
-  assert.equal(decide([rad('Hall', true)], { enabled: true }, only).target, 16);
+  assert.equal(decide([rad('Hall', true), rad('Kitchen', false)], { enabled: true }, only).target, 16);
   assert.equal(decide([rad('Kitchen', true)], { enabled: true }, only).target, 25);
   // Turned off: it does nothing.
   assert.equal(decide([rad('Kitchen', true)], { enabled: false }, cfg0).target, null);
@@ -616,4 +616,71 @@ test('the panel and Claude are told what the boiler is doing', async () => {
   assert.deepEqual(body.boiler, { enabled: true, calling: true, demand: ['Living room'], fallback: false, words: 'Boiler on: Living room is heating.' });
   const list = (await (await mcp({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'list_radiators', arguments: {} } })).json()).result.content[0].text;
   assert.match(list, /^Boiler on: Living room is heating\.\nDining room:/);
+});
+
+test('every radiator offline (the Zigbee bridge is down), or none listed, is not "nobody wants heat": a plain thermostat after 15 minutes', () => {
+  const now = Date.now();
+  const st = { enabled: true, calling: false, since: now - 60 * 60e3 };
+  const off = [{ name: 'Nursery', online: false, heating: false }, { name: 'Hall', online: false, heating: true }];
+  for (const list of [off, []]) {
+    let d = decide(list, st, cfg0, now);
+    assert.equal(d.target, null, 'left as it was at first');
+    d = decide(list, d.state, cfg0, now + 16 * 60e3);
+    assert.equal(d.target, 19);
+  }
+  // One still online: the rule goes on.
+  assert.equal(decide([...off, { name: 'Kitchen', online: true, heating: false }], st, cfg0, now).target, 16);
+});
+
+test('the rule says so when its timer has stopped, and records that it ran without writing every time', async () => {
+  googleEnv(); fakeNest({ heatC: 16 });
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  await kv.put('google', JSON.stringify({ rt: 'g-rt-1' }));
+  await kv.put('boiler', JSON.stringify({ enabled: true }));
+  await runTrigger();
+  const first = boilerState();
+  assert.ok(first.ran > 0);
+  await kv.put('boiler', JSON.stringify({ ...first, ran: Date.now() - 40 * 60e3 }));
+  assert.match((await (await ask('/radiators')).json()).boiler.words, /hasn't run for 40 minutes/);
+  await runTrigger();
+  assert.ok(Date.now() - boilerState().ran < 5000);
+});
+
+test('Google ends the access token early: a new one is fetched and the Nest still set', async () => {
+  googleEnv(); const nest = fakeNest({ heatC: 16 });
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  await kv.put('google', JSON.stringify({ rt: 'g-rt-1', at: 'dead', exp: Date.now() + 50 * 60e3, device: NEST }));
+  await kv.put('boiler', JSON.stringify({ enabled: true }));
+  const good = answers[`/v1/${NEST}`];
+  answers[`/v1/${NEST}`] = (c) => (c.headers.Authorization === 'Bearer dead' ? new Response('{}', { status: 401 }) : good(c));
+  await runTrigger();
+  assert.deepEqual(nest.sets.map((x) => x.params.heatCelsius), [25]);
+  assert.equal(boilerState().problem, '');
+});
+
+test('turned off while a run is under way: it stays off', async () => {
+  googleEnv(); fakeNest({ heatC: 16 });
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  await kv.put('google', JSON.stringify({ rt: 'g-rt-1' }));
+  await kv.put('boiler', JSON.stringify({ enabled: true }));
+  answers['/v2/device/thing'] = async () => { await kv.put('boiler', JSON.stringify({ enabled: false })); return { error: 0, msg: '', data: { thingList: things(), total: 4 } }; };
+  await runTrigger();
+  assert.equal(boilerState().enabled, false);
+});
+
+test('eWeLink won\'t renew yet, but the sign-in is still good: it is used', async () => {
+  await kv.put('ewelink', JSON.stringify(tokens({ atExpires: Date.now() + 3 * DAY })));
+  answers['/v2/user/refresh'] = () => ({ error: 500, msg: 'busy', data: {} });
+  assert.equal((await ask('/radiators')).status, 200);
+  await kv.put('ewelink', JSON.stringify(tokens({ atExpires: Date.now() - DAY })));
+  relay = makeRelay();
+  assert.equal((await ask('/radiators')).status, 502);
+});
+
+test('calls to eWeLink and Google carry a time limit', async () => {
+  let signal; const f = globalThis.fetch;
+  globalThis.fetch = (u, o) => { signal = o.signal; return f(u, o); };
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  await ask('/radiators');
+  assert.ok(signal instanceof AbortSignal);
 });
