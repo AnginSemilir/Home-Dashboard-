@@ -68,11 +68,13 @@ Like the Fuse relay, nothing needs changing in the repository: the panel already
 2. **Name**: *Home radiators*. **URL**: your worker's address followed by `/mcp/` and your access key, like `https://radiators-relay.yourname.workers.dev/mcp/YOURKEY`. The setup page shows it ready to copy. Leave the OAuth settings empty.
 3. **Add**, then turn it on in a chat. Try *"What are my radiators at?"* or *"Put the kitchen back on its schedule"*.
 
-Claude gets three tools:
+Claude gets five tools:
 
 - **list_radiators**: the temperatures, targets, modes and batteries;
 - **set_radiator_temperature**: a temperature for one radiator or all of them, which puts them on Manual;
-- **set_radiator_mode**: *schedule*, *manual* or *off*.
+- **set_radiator_mode**: *schedule*, *manual* or *off*;
+- **get_radiator_schedule**: a valve's weekly schedule, day by day;
+- **set_radiator_schedule**: replace some days of it (*"make the kitchen 21 from 6 to 8 every evening"*). The relay reads the schedule first, leaves the other days alone, and reads it back to check it was kept. The answer shows it before and after.
 
 Claude normally asks before it uses a connector's tool, and you can change that in its settings. On Claude's free plan you can add one custom connector.
 

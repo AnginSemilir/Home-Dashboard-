@@ -2,8 +2,8 @@
 // The radiators relay: a Cloudflare Worker between your Sonoff TRVZB radiator valves (in the eWeLink app)
 // and the two things that use them:
 //   • the panel's Radiators pop-up: GET/POST /radiators, only from the panel's page and only with your access key;
-//   • Claude, as a custom connector: /mcp/<access key>, with three tools (list_radiators,
-//     set_radiator_temperature, set_radiator_mode).
+//   • Claude, as a custom connector: /mcp/<access key>, with tools to list the radiators, set a temperature or a
+//     mode, and read or change the valves' weekly schedules.
 // It signs in to eWeLink through your own free developer app (OAuth), keeps that sign-in in a KV namespace and
 // renews it by itself. Optionally it also signs in to your Nest (Google's Smart Device Management API) and lets the
 // radiators run the boiler: every 2 minutes, while any radiator is heating it turns the Nest up so the boiler fires,
@@ -38,7 +38,7 @@ const LIST_FRESH = 30e3; // reuse eWeLink's answer for 30 s: the free app allows
 const GAP = 600; // ms between calls when changing several radiators (eWeLink asks for 500 ms or more)
 const STATE_LIFE = 15 * 60e3; // how long a Connect eWeLink link stays valid
 export const MIN_C = 4, MAX_C = 35;
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 const TIMEOUT = 15e3; // give up on eWeLink or Google after this long, rather than hang
 const HEARTBEAT = 10 * 60e3; // save that the boiler rule ran at least this often (144 KV writes a day, of 1,000)
 const STALE = 30 * 60e3; // …so that if it hasn't for this long, the timer has stopped, and the panel says so
@@ -181,7 +181,7 @@ export function parseRadiator(d) {
   const battery = p.battery == null || p.battery === '' || !Number.isFinite(Number(p.battery)) ? null : Number(p.battery);
   return {
     id: String(d.deviceid),
-    name: String(d.name || d.deviceid),
+    name: String(d.name || '').trim() || String(d.deviceid),
     online: d.online !== false,
     tempC: tenths(p.temperature),
     targetC: tenths(p.curTargetTemp) ?? { manual: manualC, schedule: scheduleC, off: offC }[mode] ?? null,
@@ -190,6 +190,68 @@ export function parseRadiator(d) {
     battery,
     manualC, scheduleC, offC,
   };
+}
+
+// ---------- Schedules ----------
+// The TRVZB keeps a schedule for each day of the week, as `mon`, `tues`… in its settings: a hex string of slots (six on
+// the TRVZB), each a start time in minutes and a temperature in tenths, four hex digits apiece. Unused slots repeat the
+// last one. "000000a001a400be…" is 00:00 16°, 07:00 19°… (From eWeLink's own cc.ewelink.smart.home.addon, UIID 7017.)
+export const DAYS = ['mon', 'tues', 'wed', 'thur', 'fri', 'sat', 'sun'];
+const DAY_WORDS = { mon: 'Mon', tues: 'Tue', wed: 'Wed', thur: 'Thu', fri: 'Fri', sat: 'Sat', sun: 'Sun' };
+const DAY_ARG = { monday: 'mon', tuesday: 'tues', wednesday: 'wed', thursday: 'thur', friday: 'fri', saturday: 'sat', sunday: 'sun' };
+const hhmm = (m) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+
+/** One day's schedule → [{ at: minutes, c }], or null if it isn't one we understand (then it's never overwritten). */
+export function parseDay(hex) {
+  if (typeof hex !== 'string' || !/^([0-9a-f]{8}){1,12}$/i.test(hex)) return null;
+  const out = [];
+  for (let i = 0; i < hex.length; i += 8) {
+    const at = parseInt(hex.slice(i, i + 4), 16), c = parseInt(hex.slice(i + 4, i + 8), 16) / 10;
+    if (at >= 1440 || c < MIN_C || c > MAX_C || (out.length && at < out.at(-1).at)) return null;
+    if (out.length && at === out.at(-1).at) out.pop(); // an unused slot repeats the one before
+    out.push({ at, c });
+  }
+  if (out[0].at !== 0) return null;
+  return out.filter((p, i) => !i || p.c !== out[i - 1].c);
+}
+
+/** [{ start: 'HH:MM', temperature }] → a day's hex string with `slots` slots. */
+export function dayCode(periods, slots = 6) {
+  if (!Array.isArray(periods) || !periods.length) throw new Problem(400, 'Give the day\'s periods, each with a start time and a temperature.');
+  const list = periods.map((p) => {
+    const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(String(p?.start ?? '').trim());
+    if (!m) throw new Problem(400, `"${p?.start}" isn't a time from 00:00 to 23:59.`);
+    const { c } = changeFor({ temperature: p.temperature ?? NaN });
+    return { at: Number(m[1]) * 60 + Number(m[2]), c };
+  }).sort((a, b) => a.at - b.at);
+  if (list.some((p, i) => i && p.at === list[i - 1].at)) throw new Problem(400, 'Two periods start at the same time.');
+  if (list[0].at !== 0) throw new Problem(400, 'The first period must start at 00:00 (the overnight temperature until the next one).');
+  if (list.length > slots) throw new Problem(400, `The valve takes at most ${slots} periods a day.`);
+  while (list.length < slots) list.push(list.at(-1));
+  return list.map((p) => [p.at, Math.round(p.c * 10)].map((n) => n.toString(16).padStart(4, '0')).join('')).join('');
+}
+
+/** Which days: "all", "weekdays", "weekend", or a list of day names. */
+function daysFor(days) {
+  const wanted = (Array.isArray(days) ? days : [days]).map((d) => String(d ?? '').trim().toLowerCase());
+  const out = new Set();
+  for (const d of wanted) {
+    const set = d === 'all' ? DAYS : d === 'weekdays' ? DAYS.slice(0, 5) : d === 'weekend' ? DAYS.slice(5) : DAY_ARG[d] ? [DAY_ARG[d]] : null;
+    if (!set) throw new Problem(400, `"${d}" isn't a day. Use all, weekdays, weekend, or day names such as monday.`);
+    set.forEach((x) => out.add(x));
+  }
+  return DAYS.filter((d) => out.has(d));
+}
+
+/** A week in words, with days that match grouped: "Mon, Tue: 00:00 16°, 06:00 21°, 20:00 16°. Sat…". */
+export function weekWords(week) {
+  const groups = new Map();
+  for (const d of DAYS) {
+    const p = parseDay(week?.[d]);
+    const words = p ? p.map((x) => `${hhmm(x.at)} ${fmt(x.c)}°`).join(', ') : 'not known';
+    groups.set(words, [...(groups.get(words) || []), DAY_WORDS[d]]);
+  }
+  return [...groups].map(([words, ds]) => `${ds.length === 7 ? 'Every day' : ds.join(', ')}: ${words}`).join('. ');
 }
 
 const isRadiator = (t) => (t.itemType === 1 || t.itemType === 2) && t.itemData
@@ -288,9 +350,36 @@ export const TOOLS = [
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
+  {
+    name: 'get_radiator_schedule',
+    title: 'Read a radiator\'s schedule',
+    description: 'Read the weekly schedule kept on one radiator valve, or on all of them: for each day, the times when the target temperature changes. Read it before changing it.',
+    inputSchema: { type: 'object', properties: { radiator: RADIATOR_ARG }, required: ['radiator'], additionalProperties: false },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: 'set_radiator_schedule',
+    title: 'Change a radiator\'s schedule',
+    description: 'Replace the schedule of one radiator valve (or all of them) for the days given; other days stay as they are. Call get_radiator_schedule first, and keep every period the user did not ask to change. '
+      + 'Give the whole day: the first period must start at 00:00, each period lasts until the next one, the last until midnight, and there are at most 6 a day. It does not change the radiator\'s mode: the schedule only runs in "schedule" mode. The answer gives the schedule before and after.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        radiator: RADIATOR_ARG,
+        days: { type: 'array', minItems: 1, items: { type: 'string', enum: ['all', 'weekdays', 'weekend', ...Object.keys(DAY_ARG)] }, description: 'The days to replace.' },
+        periods: {
+          type: 'array', minItems: 1, maxItems: 12, description: 'The whole day, in order.',
+          items: { type: 'object', properties: { start: { type: 'string', description: 'When it starts, 24-hour HH:MM.' }, temperature: { type: 'number', minimum: MIN_C, maximum: MAX_C, description: 'Target in °C, in steps of 0.5.' } }, required: ['start', 'temperature'], additionalProperties: false },
+        },
+      },
+      required: ['radiator', 'days', 'periods'], additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+  },
 ];
 const INSTRUCTIONS = 'These tools control the Sonoff TRVZB radiator valves in the user\'s home, through their eWeLink account. Temperatures are °C. '
   + 'Call list_radiators first to see the radiators\' names. Setting a temperature switches that radiator to manual mode until it is set back to "schedule". '
+  + 'To change what a radiator does at certain times, change its schedule (get_radiator_schedule, then set_radiator_schedule) rather than its temperature. '
   + 'A radiator only gets warm while the boiler is heating. If the boiler rule is on (list_radiators says), the boiler fires by itself '
   + 'whenever any radiator is heating, through the Nest thermostat: don\'t change the Nest\'s temperature, change the radiators.';
 
@@ -300,7 +389,7 @@ const MODE_WORDS = { schedule: 'back on its schedule', manual: 'on manual (holdi
 /** The worker. `fetch` and `gap` can be swapped in tests (the panel's browser tests run it against a fake eWeLink). */
 export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP } = {}) {
   const http = (url, opts = {}) => rawFetch(url, { ...opts, signal: AbortSignal.timeout(TIMEOUT) });
-  let cached = null; // { at, list, others }: eWeLink's last answer, shared by the panel and Claude for LIST_FRESH
+  let cached = null; // { at, list, others, weeks }: eWeLink's last answer, shared by the panel and Claude for LIST_FRESH
   let gAccess = null; // { token, exp }: Google's short-lived access token
   let nestName = null; // enterprises/…/devices/…: the thermostat, once found
 
@@ -388,7 +477,8 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
     }
     const all = [...seen.values()];
     const list = all.filter(isRadiator).map((t) => parseRadiator(t.itemData)).sort((a, b) => a.name.localeCompare(b.name, 'en-GB'));
-    cached = { at: Date.now(), list, others: all.filter((t) => !isRadiator(t)).map((t) => ({ name: t.itemData?.name || t.itemData?.deviceid || '?', uiid: t.itemData?.extra?.uiid ?? '?' })) };
+    const weeks = new Map(all.filter(isRadiator).map((t) => [String(t.itemData.deviceid), Object.fromEntries(DAYS.map((d) => [d, t.itemData.params?.[d]]))]));
+    cached = { at: Date.now(), list, weeks, others: all.filter((t) => !isRadiator(t)).map((t) => ({ name: t.itemData?.name || t.itemData?.deviceid || '?', uiid: t.itemData?.extra?.uiid ?? '?' })) };
     return list;
   }
 
@@ -409,6 +499,40 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
       }
     }
     return { done, failed, c, mode: wanted.temperature != null && wanted.temperature !== '' ? 'manual' : wanted.mode };
+  }
+
+  /** Replace some days of one radiator's schedule, or several radiators'; read it back to be sure it was kept. */
+  async function changeSchedule(env, who, days, periods) {
+    const which = daysFor(days);
+    dayCode(periods, 12); // refuse a bad request before touching anything
+    const targets = pick(await radiators(env, { fresh: true }), who); // fresh: someone may just have changed it in the app
+    const weeks = cached.weeks;
+    const lines = [];
+    let ok = 0;
+    for (const [i, r] of targets.entries()) {
+      if (i) await sleep(gap);
+      const before = weeks.get(r.id);
+      try {
+        if (!DAYS.every((d) => parseDay(before[d]))) throw new Problem(502, 'eWeLink didn\'t send a schedule the relay understands, so it was left alone. Change it in the eWeLink app.');
+        const after = { ...before };
+        for (const d of which) after[d] = dayCode(periods, before[d].length / 8);
+        await call(env, 'POST', '/v2/device/thing/status', { body: { type: 1, id: r.id, params: after } }); // all seven days, as eWeLink's own code does
+        let kept = false;
+        for (let n = 0; n < 3 && !kept; n++) {
+          await sleep(gap * 3);
+          const seen = (await radiators(env, { fresh: true }).then(() => cached.weeks.get(r.id)).catch(() => null)) || {};
+          kept = DAYS.every((d) => String(seen[d]).toLowerCase() === after[d].toLowerCase());
+        }
+        ok++;
+        lines.push(`${r.name}: ${kept ? 'schedule changed, and eWeLink shows the new one.' : 'eWeLink took the change but doesn\'t show it yet. Read the schedule again in a minute to be sure.'}`,
+          `  Before: ${weekWords(before)}`, `  Now: ${weekWords(after)}`,
+          ...(r.mode === 'schedule' ? [] : [`  It isn't following its schedule at the moment (it's ${r.mode === 'off' ? 'off' : 'on manual'}).`]));
+      } catch (e) {
+        if (e instanceof Problem && e.status === 503) throw e;
+        lines.push(`${r.name}: schedule not changed. ${e.message}`);
+      }
+    }
+    return { text: lines.join('\n'), isError: !ok };
   }
 
   // --- The Nest (Google's Smart Device Management API) ---
@@ -554,6 +678,11 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
       if (!list.length) return 'eWeLink didn\'t list any radiator valves on this account. (A free eWeLink developer app may not be allowed to see them: the relay\'s setup page shows what eWeLink did list.)';
       return [...(boiler.enabled ? [boiler.words] : []), ...list.map(describe)].join('\n');
     }
+    if (name === 'get_radiator_schedule') {
+      const targets = pick(await radiators(env, { fresh: true }), args.radiator);
+      return targets.map((x) => `${x.name} (${x.mode === 'schedule' ? 'following it' : `not following it: ${x.mode}`}): ${weekWords(cached.weeks.get(x.id))}`).join('\n');
+    }
+    if (name === 'set_radiator_schedule') return changeSchedule(env, args.radiator, args.days, args.periods);
     if (name === 'set_radiator_temperature' || name === 'set_radiator_mode') {
       const wanted = name === 'set_radiator_temperature' ? { temperature: args.temperature } : { mode: args.mode };
       const r = await change(env, args.radiator, wanted);

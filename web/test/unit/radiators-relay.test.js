@@ -4,7 +4,7 @@
 // what the panel and Claude (MCP) can read and change, what it refuses, and the boiler rule.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeRelay, sign, parseRadiator, pick, changeFor, describe, decide, boilerConfig, boilerWords, BOILER } from '../../../relay/radiators-relay.js';
+import { makeRelay, sign, parseRadiator, pick, changeFor, describe, decide, boilerConfig, boilerWords, BOILER, parseDay, dayCode, weekWords, DAYS } from '../../../relay/radiators-relay.js';
 
 const PANEL = 'https://anginsemilir.github.io';
 const RELAY = 'https://radiators-relay.example.workers.dev';
@@ -304,7 +304,7 @@ test('not connected yet: the panel and Claude are told how to connect', async ()
   assert.match(m.result.content[0].text, /Not connected to eWeLink yet/);
 });
 
-test('Claude (MCP): only at the secret address; initialize, the three tools, and notifications', async () => {
+test('Claude (MCP): only at the secret address; initialize, the tools, and notifications', async () => {
   assert.equal((await mcp({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }, 'wrong-key')).status, 404);
   assert.equal((await relay.fetch(new Request(`${RELAY}/mcp/${KEY}`), env)).status, 405, 'no event stream on GET');
   assert.equal((await relay.fetch(new Request(`${RELAY}/mcp/%E0%A4%A`, { method: 'POST', body: '{}' }), env)).status, 404);
@@ -326,7 +326,7 @@ test('Claude (MCP): only at the secret address; initialize, the three tools, and
   assert.equal(await r.text(), '');
 
   const tools = (await (await mcp({ jsonrpc: '2.0', id: 3, method: 'tools/list' })).json()).result.tools;
-  assert.deepEqual(tools.map((t) => t.name), ['list_radiators', 'set_radiator_temperature', 'set_radiator_mode']);
+  assert.deepEqual(tools.map((t) => t.name), ['list_radiators', 'set_radiator_temperature', 'set_radiator_mode', 'get_radiator_schedule', 'set_radiator_schedule']);
   for (const t of tools) assert.equal(t.inputSchema.type, 'object');
   assert.equal(tools[0].annotations.readOnlyHint, true);
   assert.deepEqual(tools[2].inputSchema.properties.mode.enum, ['schedule', 'manual', 'off']);
@@ -683,4 +683,87 @@ test('calls to eWeLink and Google carry a time limit', async () => {
   await kv.put('ewelink', JSON.stringify(tokens()));
   await ask('/radiators');
   assert.ok(signal instanceof AbortSignal);
+});
+
+// ---------- Schedules ----------
+// The codes are from valves people have posted (homebridge issue 3577, SonoffLAN issue 1559) and eWeLink's own add-on.
+const WEEKDAY = '000000a001a400be025800a0025800a003fc00be056400a0'; // 16°, 19° from 07:00 to 10:00 and 17:00 to 23:00
+const WEEKEND = '000000a001a400be025800be025800be025800be056400a0'; // 16°, 19° from 07:00 to 23:00
+const week = () => ({ mon: WEEKDAY, tues: WEEKDAY, wed: WEEKDAY, thur: WEEKDAY, fri: WEEKDAY, sat: WEEKEND, sun: WEEKEND });
+/** eWeLink, remembering what it's sent. */
+function fakeValves({ forget = false, ...over } = {}) {
+  const list = things();
+  list[1].itemData.params = { ...list[1].itemData.params, ...week() };
+  list[2].itemData.params = { ...list[2].itemData.params, ...week(), ...over };
+  list[2].itemData.name = 'Kitchen radiator ';
+  answers['/v2/device/thing'] = () => ({ error: 0, msg: '', data: { thingList: JSON.parse(JSON.stringify(list)), total: 4 } });
+  answers['/v2/device/thing/status'] = (c) => {
+    const b = JSON.parse(c.body);
+    if (!forget) Object.assign(list.find((t) => t.itemData.deviceid === b.id).itemData.params, b.params);
+    return { error: 0, msg: '', data: {} };
+  };
+  relay = makeRelay({ gap: 1 });
+}
+const callTool = async (name, args) => (await (await mcp({ jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name, arguments: args } })).json()).result;
+const posted = () => toEwelink().filter((c) => c.method === 'POST').map((c) => JSON.parse(c.body));
+
+test('a day\'s schedule code: read, written back the same, and never guessed at', () => {
+  assert.deepEqual(parseDay(WEEKDAY), [{ at: 0, c: 16 }, { at: 420, c: 19 }, { at: 600, c: 16 }, { at: 1020, c: 19 }, { at: 1380, c: 16 }]);
+  assert.deepEqual(parseDay(WEEKEND), [{ at: 0, c: 16 }, { at: 420, c: 19 }, { at: 1380, c: 16 }]);
+  assert.deepEqual(parseDay('000000a0016800be021c00a003c000be052800a0052800a0').map((p) => p.at), [0, 360, 540, 960, 1320]);
+  for (const bad of [undefined, null, '', 'zz', WEEKDAY.slice(1), '01a400be', '0000ffff', '000000a0ffffffff', '000000a0025800be01a400a0']) assert.equal(parseDay(bad), null, String(bad));
+
+  assert.equal(dayCode([{ start: '00:00', temperature: 16 }, { start: '6:30', temperature: 21 }, { start: '20:00', temperature: 16 }]), '000000a0018600d204b000a004b000a004b000a004b000a0');
+  assert.equal(dayCode([{ start: '20:00', temperature: 16 }, { start: '00:00', temperature: 20.5 }], 2), '000000cd04b000a0', 'put in order');
+  const p = (...x) => x.map(([start, temperature]) => ({ start, temperature }));
+  assert.throws(() => dayCode(p(['06:00', 21])), /must start at 00:00/);
+  assert.throws(() => dayCode(p(['00:00', 16], ['24:00', 21])), /isn't a time/);
+  assert.throws(() => dayCode(p(['00:00', 16], ['00:00', 21])), /same time/);
+  assert.throws(() => dayCode(p(['00:00', 50])), /from 4 to 35/);
+  assert.throws(() => dayCode([{ start: '00:00' }]), /from 4 to 35/);
+  assert.throws(() => dayCode([]), /Give the day's periods/);
+  assert.throws(() => dayCode(p(['00:00', 16], ['01:00', 17], ['02:00', 16], ['03:00', 17], ['04:00', 16], ['05:00', 17], ['06:00', 16])), /at most 6/);
+  assert.equal(weekWords(week()), 'Mon, Tue, Wed, Thu, Fri: 00:00 16°, 07:00 19°, 10:00 16°, 17:00 19°, 23:00 16°. Sat, Sun: 00:00 16°, 07:00 19°, 23:00 16°');
+  assert.match(weekWords({ ...week(), sun: 'nonsense' }), /Sun: not known$/);
+});
+
+test('Claude (MCP): reads a schedule, and changes some days without touching the others or the mode', async () => {
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  fakeValves();
+  let res = await callTool('get_radiator_schedule', { radiator: 'Kitchen radiator' });
+  assert.equal(res.isError, false);
+  assert.equal(res.content[0].text, `Kitchen radiator (following it): ${weekWords(week())}`);
+
+  res = await callTool('set_radiator_schedule', { radiator: 'kitchen', days: ['weekend'], periods: [{ start: '00:00', temperature: 16 }, { start: '07:00', temperature: 21 }, { start: '23:00', temperature: 16 }] });
+  assert.equal(res.isError, false);
+  assert.match(res.content[0].text, /^Kitchen radiator: schedule changed, and eWeLink shows the new one\./);
+  assert.match(res.content[0].text, /Before: .*Sat, Sun: 00:00 16°, 07:00 19°, 23:00 16°\n  Now: .*Sat, Sun: 00:00 16°, 07:00 21°, 23:00 16°$/);
+  const sat = '000000a001a400d2056400a0056400a0056400a0056400a0';
+  assert.deepEqual(posted(), [{ type: 1, id: 'a4c138trv2', params: { ...week(), sat, sun: sat } }], 'one change, all seven days, no mode');
+  res = await callTool('get_radiator_schedule', { radiator: 'kitchen' });
+  assert.match(res.content[0].text, /Sat, Sun: 00:00 16°, 07:00 21°, 23:00 16°$/);
+
+  // On manual: it says the schedule isn't running.
+  res = await callTool('set_radiator_schedule', { radiator: 'living', days: ['monday'], periods: [{ start: '00:00', temperature: 18 }] });
+  assert.match(res.content[0].text, /It isn't following its schedule at the moment \(it's on manual\)/);
+});
+
+test('Claude (MCP): a schedule that can\'t be read is never overwritten, a bad request changes nothing, and an unconfirmed change is said to be', async () => {
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  const periods = [{ start: '00:00', temperature: 16 }];
+  fakeValves({ wed: undefined });
+  let res = await callTool('set_radiator_schedule', { radiator: 'kitchen', days: ['monday'], periods });
+  assert.equal(res.isError, true);
+  assert.match(res.content[0].text, /schedule not changed\. eWeLink didn't send a schedule the relay understands/);
+  for (const [args, why] of [[{ days: ['someday'], periods }, /isn't a day/], [{ days: ['all'], periods: [{ start: '07:00', temperature: 21 }] }, /must start at 00:00/], [{ days: ['all'] }, /Give the day's periods/]]) {
+    res = await callTool('set_radiator_schedule', { radiator: 'living', ...args });
+    assert.equal(res.isError, true);
+    assert.match(res.content[0].text, why);
+  }
+  assert.equal(posted().length, 0);
+
+  fakeValves({ forget: true });
+  res = await callTool('set_radiator_schedule', { radiator: 'kitchen', days: ['all'], periods });
+  assert.match(res.content[0].text, /eWeLink took the change but doesn't show it yet/);
+  assert.equal(DAYS.length, 7);
 });
