@@ -423,7 +423,7 @@ test('the boiler rule when the radiators can\'t be read: as it was, then after 1
   assert.deepEqual([target, state.calling, state.failSince, state.fallback], [null, true, t0, false]);
   assert.match(boilerWords(state), /couldn't be read just now, so the boiler stays on/);
   ({ state, target } = decide(null, state, cfg0, t0 + 16 * 60e3));
-  assert.deepEqual([target, state.fallback, state.calling], [19, true, false]);
+  assert.deepEqual([target, state.fallback, state.calling], [18, true, false]);
   assert.match(boilerWords(state), /plain thermostat at 18°C/);
   // Back: straight to the rule again, without waiting out a rest.
   ({ state, target } = decide([rad('Kitchen', true)], state, cfg0, t0 + 17 * 60e3));
