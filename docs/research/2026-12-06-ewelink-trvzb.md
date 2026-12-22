@@ -35,6 +35,7 @@ From [AlexxIT/SonoffLAN](https://github.com/AlexxIT/SonoffLAN) (MIT), `custom_co
 | What | eWeLink parameter |
 |---|---|
 | Device type | `uiid` 7017 (SonoffLAN treats 7049 the same) |
+| Weekly schedule (added 22 Dec) | `mon`, `tues`, `wed`, `thur`, `fri`, `sat`, `sun`: each a hex string of six slots, start minute then temperature × 10, four hex digits each; unused slots repeat the last. From eWeLink's own [add-on code](https://github.com/eWeLinkCUBE/cc.ewelink.smart.home.addon) (UIID7017, `setSchedule`) and [valves people have posted](https://github.com/homebridge/homebridge/issues/3577) |
 | Mode | `workMode`: `"0"` manual, `"1"` off/eco (frost), `"2"` auto (its schedule) |
 | Room temperature | `temperature`, in tenths (firmware 1.4+ sends a string, e.g. `"205"` = 20.5°C) |
 | Target now | `curTargetTemp`, in tenths |
