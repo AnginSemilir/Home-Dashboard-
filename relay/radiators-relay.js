@@ -38,7 +38,7 @@ const LIST_FRESH = 30e3; // reuse eWeLink's answer for 30 s: the free app allows
 const GAP = 600; // ms between calls when changing several radiators (eWeLink asks for 500 ms or more)
 const STATE_LIFE = 15 * 60e3; // how long a Connect eWeLink link stays valid
 export const MIN_C = 4, MAX_C = 35;
-const VERSION = '1.3.0';
+const VERSION = '1.3.1';
 const TIMEOUT = 15e3; // give up on eWeLink or Google after this long, rather than hang
 const HEARTBEAT = 10 * 60e3; // save that the boiler rule ran at least this often (144 KV writes a day, of 1,000)
 const STALE = 30 * 60e3; // …so that if it hasn't for this long, the timer has stopped, and the panel says so
@@ -482,22 +482,47 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
     return list;
   }
 
+  // eWeLink sometimes says a radiator didn't take a change (error 4002), or doesn't answer in time, when it did: the
+  // valves run on batteries and can be slow to reply. So after those, look before calling it a failure.
+  const unsure = (e) => (e instanceof EwelinkError ? e.code === 4002 || e.code === 500 : !(e instanceof Problem));
+
+  /** Read the radiators again, up to three times, until `ok()` is happy with what eWeLink shows. */
+  async function shows(env, ok) {
+    for (let n = 0; n < 3; n++) {
+      await sleep(gap * 3);
+      try {
+        await radiators(env, { fresh: true });
+        if (ok()) return true;
+      } catch { /* try again */ }
+    }
+    return false;
+  }
+
   /** Change one radiator or several (one at a time, as eWeLink asks). */
   async function change(env, who, wanted) {
     const { params, c } = changeFor(wanted);
     const targets = pick(await radiators(env), who);
-    const done = [], failed = [];
+    const done = [], failed = [], changed = [];
+    const now = (r) => cached.list.find((x) => x.id === r.id); // the list may have been read again since
     for (const [i, r] of targets.entries()) {
       if (i) await sleep(gap);
       try {
         await call(env, 'POST', '/v2/device/thing/status', { body: { type: 1, id: r.id, params } });
-        applyChange(r, params);
-        done.push(r.name);
       } catch (e) {
         if (e instanceof Problem && e.status === 503) throw e; // not signed in: nothing else will work either
-        failed.push({ name: r.name, error: e.message });
+        const took = unsure(e) && await shows(env, () => {
+          const x = now(r);
+          return x && MODE_CODE[x.mode] === params.workMode && (params.manTargetTemp == null || Math.round(x.manualC * 10) === params.manTargetTemp);
+        });
+        if (!took) {
+          failed.push({ name: r.name, error: e.message });
+          continue;
+        }
       }
+      changed.push(r);
+      done.push(r.name);
     }
+    for (const r of changed) applyChange(now(r) || r, params);
     return { done, failed, c, mode: wanted.temperature != null && wanted.temperature !== '' ? 'manual' : wanted.mode };
   }
 
@@ -516,13 +541,15 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
         if (!DAYS.every((d) => parseDay(before[d]))) throw new Problem(502, 'eWeLink didn\'t send a schedule the relay understands, so it was left alone. Change it in the eWeLink app.');
         const after = { ...before };
         for (const d of which) after[d] = dayCode(periods, before[d].length / 8);
-        await call(env, 'POST', '/v2/device/thing/status', { body: { type: 1, id: r.id, params: after } }); // all seven days, as eWeLink's own code does
-        let kept = false;
-        for (let n = 0; n < 3 && !kept; n++) {
-          await sleep(gap * 3);
-          const seen = (await radiators(env, { fresh: true }).then(() => cached.weeks.get(r.id)).catch(() => null)) || {};
-          kept = DAYS.every((d) => String(seen[d]).toLowerCase() === after[d].toLowerCase());
+        let error = null;
+        try {
+          await call(env, 'POST', '/v2/device/thing/status', { body: { type: 1, id: r.id, params: after } }); // all seven days, as eWeLink's own code does
+        } catch (e) {
+          if (!unsure(e)) throw e;
+          error = e;
         }
+        const kept = await shows(env, () => DAYS.every((d) => String(cached.weeks.get(r.id)?.[d]).toLowerCase() === after[d].toLowerCase()));
+        if (error && !kept) throw error;
         ok++;
         lines.push(`${r.name}: ${kept ? 'schedule changed, and eWeLink shows the new one.' : 'eWeLink took the change but doesn\'t show it yet. Read the schedule again in a minute to be sure.'}`,
           `  Before: ${weekWords(before)}`, `  Now: ${weekWords(after)}`,

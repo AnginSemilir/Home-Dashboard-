@@ -767,3 +767,41 @@ test('Claude (MCP): a schedule that can\'t be read is never overwritten, a bad r
   assert.match(res.content[0].text, /eWeLink took the change but doesn't show it yet/);
   assert.equal(DAYS.length, 7);
 });
+
+test('eWeLink says a radiator didn\'t take a change when it did: the relay looks before saying so', async () => {
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  const periods = [{ start: '00:00', temperature: 16 }, { start: '06:30', temperature: 21 }, { start: '21:00', temperature: 16 }];
+  const falseError = (body) => {
+    fakeValves();
+    const take = answers['/v2/device/thing/status'];
+    answers['/v2/device/thing/status'] = (c) => { take(c); if (body instanceof Error) throw body; return body; };
+  };
+  // The change went through, whatever eWeLink answered (or if it never answered).
+  for (const body of [{ error: 4002, msg: 'timeout', data: {} }, new DOMException('timed out', 'TimeoutError')]) {
+    falseError(body);
+    let res = await callTool('set_radiator_schedule', { radiator: 'kitchen', days: ['all'], periods });
+    assert.equal(res.isError, false);
+    assert.match(res.content[0].text, /schedule changed, and eWeLink shows the new one.*\n.*\n  Now: Every day: 00:00 16°, 06:30 21°, 21:00 16°$/);
+    res = await callTool('set_radiator_temperature', { radiator: 'kitchen', temperature: 21 });
+    assert.equal(res.isError, false);
+    assert.match(res.content[0].text, /^Set Kitchen radiator to 21°C/);
+    assert.match((await callTool('list_radiators', {})).content[0].text, /Kitchen radiator: .*target 21°C \(manual/);
+  }
+  // It really didn't take it: still an error.
+  fakeValves({ forget: true });
+  answers['/v2/device/thing/status'] = () => ({ error: 4002, msg: '', data: {} });
+  let res = await callTool('set_radiator_schedule', { radiator: 'kitchen', days: ['all'], periods });
+  assert.equal(res.isError, true);
+  assert.match(res.content[0].text, /schedule not changed\. The radiator didn't take the change/);
+  res = await callTool('set_radiator_temperature', { radiator: 'kitchen', temperature: 21 });
+  assert.equal(res.isError, true);
+  assert.match(res.content[0].text, /not changed\. The radiator didn't take the change/);
+  // A clear refusal is believed straight away, without looking.
+  answers['/v2/device/thing/status'] = () => ({ error: 30022, msg: '', data: {} });
+  await callTool('list_radiators', {});
+  const reads = () => toEwelink().filter((c) => c.method === 'GET').length;
+  const n = reads();
+  res = await callTool('set_radiator_temperature', { radiator: 'kitchen', temperature: 21 });
+  assert.match(res.content[0].text, /offline/);
+  assert.equal(reads(), n);
+});
