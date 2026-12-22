@@ -121,18 +121,18 @@ It uses the Google sign-in you already made for the panel (docs/google.md).
 
 - `BOILER_ON_C` (default 25)
 - `BOILER_OFF_C` (default 16): this also keeps the Nest's room at least that warm
-- `BOILER_FALLBACK_C` (default 19)
+- `BOILER_FALLBACK_C` (default 18)
 - `BOILER_CALLERS`: only these radiators can start the boiler. Use their names, separated by commas, like `Living room, Kitchen`.
 
 ### What happens when something goes wrong
 
-- **eWeLink can't be read, or every radiator is offline** (the Zigbee bridge is down): the boiler stays as it was for now. After 15 minutes, the Nest becomes a plain thermostat at 19° (`BOILER_FALLBACK_C`) until the radiators are back.
+- **eWeLink can't be read, or every radiator is offline** (the Zigbee bridge is down): the boiler stays as it was for now. After 15 minutes, the Nest becomes a plain thermostat at 18° (`BOILER_FALLBACK_C`) until the radiators are back.
 - **Google or the Nest can't be reached:** the Nest keeps the last temperature it was set to (25° or 16°). The setup page says what's wrong.
 - **The timer stops running:** after 30 minutes, the panel, Claude and the setup page say so. The Nest keeps its last temperature.
 - **Your home internet goes down:** the Nest keeps its last temperature (25° or 16°) and can't be changed until it's back, except by hand on the Nest itself. The radiators keep following their own schedules.
 - **The Nest is set to Off** (for the summer) **or Eco:** the rule leaves it alone.
 - **Someone changes the Nest by hand:** the rule puts it back within 2 minutes. Change the radiators instead.
-- **To stop using it:** setup page → **Turn the boiler rule off**. The Nest goes back to 19° as a plain thermostat. Then give it its schedule back.
+- **To stop using it:** setup page → **Turn the boiler rule off**. The Nest goes back to 18° as a plain thermostat. Then give it its schedule back.
 - **eWeLink's "heating" status is what starts the boiler,** so watch the first few days. If a valve shows **Heating** when its room is warm, the boiler keeps running for it. You can leave that room out with `BOILER_CALLERS`.
 
 ## Limits and upkeep
