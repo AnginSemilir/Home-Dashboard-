@@ -21,7 +21,7 @@
 // To let the radiators run the boiler through your Nest, also these Secrets (docs/radiators.md, "The boiler"):
 //     GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET   the panel's Google OAuth client (docs/google.md)
 //     NEST_PROJECT_ID                          the panel's Device Access project ID
-//   and, if you like, these Text variables: BOILER_ON_C (default 25), BOILER_OFF_C (16), BOILER_FALLBACK_C (19),
+//   and, if you like, these Text variables: BOILER_ON_C (default 25), BOILER_OFF_C (16), BOILER_FALLBACK_C (18),
 //     BOILER_CALLERS (radiator names, with commas, allowed to start the boiler; default: all of them).
 
 const PANEL = 'https://anginsemilir.github.io'; // the only page allowed to use /radiators
@@ -50,7 +50,7 @@ const SCOPE_SDM = 'https://www.googleapis.com/auth/sdm.service';
 export const BOILER = {
   onC: 25, // the Nest's target while a radiator wants heat: well above the room, so the Nest calls for heat
   offC: 16, // …and while none does. The Nest still keeps its own room above this, so it's also the backup
-  fallbackC: 19, // when the radiators can't be read for `fallbackAfter`, or the rule is turned off: a plain thermostat
+  fallbackC: 18, // when the radiators can't be read for `fallbackAfter`, or the rule is turned off: a plain thermostat
   minOn: 4 * 60e3, // once on, the boiler stays on at least this long…
   minOff: 4 * 60e3, // …and once off, off this long, so it doesn't flick on and off
   fallbackAfter: 15 * 60e3,

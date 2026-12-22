@@ -424,16 +424,16 @@ test('the boiler rule when the radiators can\'t be read: as it was, then after 1
   assert.match(boilerWords(state), /couldn't be read just now, so the boiler stays on/);
   ({ state, target } = decide(null, state, cfg0, t0 + 16 * 60e3));
   assert.deepEqual([target, state.fallback, state.calling], [19, true, false]);
-  assert.match(boilerWords(state), /plain thermostat at 19°C/);
+  assert.match(boilerWords(state), /plain thermostat at 18°C/);
   // Back: straight to the rule again, without waiting out a rest.
   ({ state, target } = decide([rad('Kitchen', true)], state, cfg0, t0 + 17 * 60e3));
   assert.deepEqual([target, state.fallback, state.failSince, state.calling], [25, false, 0, true]);
 });
 
 test('the boiler rule\'s settings: the worker\'s variables, within sensible bounds', () => {
-  assert.deepEqual([cfg0.onC, cfg0.offC, cfg0.fallbackC, cfg0.callers], [25, 16, 19, []]);
+  assert.deepEqual([cfg0.onC, cfg0.offC, cfg0.fallbackC, cfg0.callers], [25, 16, 18, []]);
   const c = boilerConfig({ BOILER_ON_C: '24', BOILER_OFF_C: '15.5', BOILER_FALLBACK_C: 'warm', BOILER_CALLERS: ' Lounge ,, Kitchen ' });
-  assert.deepEqual([c.onC, c.offC, c.fallbackC, c.callers], [24, 15.5, 19, ['lounge', 'kitchen']]);
+  assert.deepEqual([c.onC, c.offC, c.fallbackC, c.callers], [24, 15.5, 18, ['lounge', 'kitchen']]);
   assert.equal(boilerConfig({ BOILER_ON_C: '60' }).onC, BOILER.onC);
   assert.match(boilerWords({ enabled: false }), /Nest runs the boiler by itself/);
 });
@@ -515,7 +515,7 @@ test('the setup page: what the boiler needs, the Nest as it is, and a button tha
 
   // Off: the Nest goes back to being a plain thermostat.
   r = await post({ key: KEY, on: '0' });
-  assert.deepEqual(nest.sets.at(-1).params, { heatCelsius: 19 });
+  assert.deepEqual(nest.sets.at(-1).params, { heatCelsius: 18 });
   assert.equal(boilerState().enabled, false);
 });
 
@@ -571,10 +571,10 @@ test('the trigger: no radiator heating → down to 16°; eWeLink down for 15 min
   await runTrigger();
   assert.equal(nest.sets.length, 1);
   assert.ok(boilerState().failSince > 0);
-  // …and after 15 minutes it becomes a plain thermostat at 19°.
+  // …and after 15 minutes it becomes a plain thermostat at 18°.
   await kv.put('boiler', JSON.stringify({ ...boilerState(), failSince: Date.now() - 16 * 60e3 }));
   await runTrigger();
-  assert.deepEqual(nest.sets.map((x) => x.params.heatCelsius), [16, 19]);
+  assert.deepEqual(nest.sets.map((x) => x.params.heatCelsius), [16, 18]);
   assert.equal(boilerState().fallback, true);
 
   // Google's sign-in revoked (once the saved access token has run out): nothing changes, and it says how to fix it.
@@ -626,7 +626,7 @@ test('every radiator offline (the Zigbee bridge is down), or none listed, is not
     let d = decide(list, st, cfg0, now);
     assert.equal(d.target, null, 'left as it was at first');
     d = decide(list, d.state, cfg0, now + 16 * 60e3);
-    assert.equal(d.target, 19);
+    assert.equal(d.target, 18);
   }
   // One still online: the rule goes on.
   assert.equal(decide([...off, { name: 'Kitchen', online: true, heating: false }], st, cfg0, now).target, 16);
