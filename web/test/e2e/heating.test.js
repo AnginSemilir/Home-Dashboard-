@@ -1,0 +1,313 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// The Heating screen: every room's day, boosts, the dial, the week, and costs. Behind it is the real relay
+// (relay/radiators-relay.js) in front of a fake eWeLink, so these also check that the two understand each other.
+// The panel's clock is Friday 25 September 2026, 09:41.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { startBrowser, openPanel, NOW } from '../support/browser.js';
+import { fuseSettings } from '../support/mocks.js';
+
+let env;
+before(async () => { env = await startBrowser(); });
+after(async () => { await env?.close(); });
+
+const sets = (calls) => calls.filter((c) => c.service === 'ewelink' && c.method === 'POST').map((c) => c.body);
+const asked = (calls) => calls.filter((c) => c.service === 'radiators' && c.method === 'POST').map((c) => c.body);
+const state = (page, id) => page.locator(`.hr-row[data-id="${id}"] .hr-state`).textContent();
+const toast = (page, text) => page.locator('.toast:not(.hidden)', { hasText: text }).waitFor();
+const boiler = () => ({ enabled: true, calling: true, since: Date.now() - 60e3, demand: ['Dining room', 'Living room'], fallback: false, ran: Date.now() });
+async function openHeating(opts = {}) {
+  const got = await openPanel(env, { radiators: true, ...opts });
+  await got.page.locator('#dock .b-heat').click();
+  await got.page.locator('#heating .hr-row').first().waitFor();
+  return got;
+}
+/** Hex as the valve keeps it → "00:00 16, 06:30 21". */
+const readDay = (hex) => [...new Set(hex.match(/.{8}/g))].map((p) => { const m = parseInt(p.slice(0, 4), 16); return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')} ${parseInt(p.slice(4), 16) / 10}`; }).join(', ');
+
+test('the Heating button says what the boiler is doing and opens every room, with its day', async () => {
+  const { ctx, page, problems } = await openPanel(env, { radiators: true, boiler: boiler() });
+  const button = page.locator('#dock .b-heat');
+  await button.locator('.d-sub', { hasText: '2 rooms warming' }).waitFor();
+  await button.click();
+  await page.locator('#heating .hr-row').first().waitFor();
+  assert.deepEqual(await page.$$eval('#heating .hr-row', (els) => els.map((el) => [el.querySelector('.hr-name').textContent, el.querySelector('.hr-temp').textContent, el.querySelector('.hr-state').textContent])), [
+    ['Cloakroom', '16.9°', 'Offline: check its batteries'],
+    ['Dining room', '17.8°', 'Battery 12%. Warming to 19°'],
+    ['Hallway', '17.1°', 'Off'],
+    ['Kitchen', '19.6°', 'Held at 19°'],
+    ['Living room', '19.2°', 'Warming to 20.5°'],
+  ]);
+  await page.locator('.hs-boiler.on', { hasText: 'Boiler on for Dining room and Living room' }).waitFor();
+  // The day: what's planned, what was measured, and when it was on. Held rooms show what they're held at from now on.
+  const living = page.locator('.hr-row[data-id="trv-living"] .day');
+  assert.deepEqual(await living.locator('.blk em').allTextContents(), ['16°', '20.5°', '16°']);
+  await living.locator('svg.real path').waitFor({ state: 'attached' });
+  assert.ok(await living.locator('.burn').count() > 0);
+  assert.equal(await page.locator('.hr-row[data-id="trv-kitchen"] .blk.hold').count(), 1);
+  assert.equal(await page.locator('.hr-row[data-id="trv-hall"] .blk.off').count(), 1);
+  assert.equal(await page.locator('.hr-hours b').textContent(), '09:41');
+  assert.match(await page.locator('.hr-total').textContent(), /^About \d+p of heating so far today$/);
+  assert.ok(await page.getByRole('button', { name: /^Boost Cloakroom/ }).isDisabled(), 'an offline room can\'t be changed');
+
+  await page.getByRole('button', { name: 'Back to the panel' }).click();
+  assert.ok(await page.locator('#heating').isHidden());
+  assert.deepEqual(problems, []);
+  await ctx.close();
+});
+
+test('one tap boosts a room for an hour, with a way back; Stop ends it', async () => {
+  const { ctx, page, calls, problems } = await openHeating();
+  await page.getByRole('button', { name: 'Boost Living room to 22.5° for 1 hour' }).click();
+  await page.locator('.hr-row[data-id="trv-living"] .hr-boost.on').waitFor(); // at once
+  await toast(page, 'Living room: 22.5° for 1 hour');
+  assert.equal(await state(page, 'trv-living'), 'Boost to 22.5°, 1 h left');
+  assert.deepEqual(asked(calls), [{ radiator: 'trv-living', boost: { temperature: 22.5, minutes: 60 } }]);
+  assert.deepEqual(sets(calls), [{ type: 1, id: 'trv-living', params: { workMode: '0', manTargetTemp: 225 } }]);
+
+  await page.locator('.toast button', { hasText: 'Undo' }).click();
+  await toast(page, 'Living room: boost stopped');
+  assert.deepEqual(sets(calls).at(-1), { type: 1, id: 'trv-living', params: { workMode: '2' } });
+  assert.equal(await state(page, 'trv-living'), 'Warming to 20.5°');
+
+  // Two at once go one after the other; a room that was off goes back to off.
+  await page.getByRole('button', { name: /^Boost Hallway/ }).click();
+  await page.getByRole('button', { name: /^Boost Dining room/ }).click();
+  await toast(page, 'Dining room: 21° for 1 hour');
+  await page.getByRole('button', { name: 'Stop the boost in Hallway' }).click();
+  await toast(page, 'Hallway: boost stopped');
+  assert.deepEqual(sets(calls).slice(2).map((s) => [s.id, s.params.workMode]), [['trv-hall', '0'], ['trv-dining', '0'], ['trv-hall', '1']]);
+  assert.equal(await state(page, 'trv-hall'), 'Off');
+
+  // Kitchen is held and the dining room is boosted: both back on schedule in one go.
+  await page.getByRole('button', { name: 'Put 2 rooms back on schedule' }).click();
+  await toast(page, 'Dining room and Kitchen: back on schedule');
+  assert.deepEqual(asked(calls).at(-1), { radiator: ['trv-dining', 'trv-kitchen'], mode: 'schedule' });
+  assert.deepEqual(sets(calls).slice(-2).map((s) => s.params.workMode), ['2', '2']);
+  assert.deepEqual(problems, []);
+  await ctx.close();
+});
+
+test('the dial: several taps make one change, kept until the schedule\'s next change, or for as long as you choose', async () => {
+  const { ctx, page, calls, problems } = await openHeating();
+  await page.locator('.hr-row[data-id="trv-living"]').click({ position: { x: 400, y: 30 } }); // anywhere on the row
+  await page.locator('#heating h1', { hasText: 'Living room' }).waitFor();
+  assert.equal(await page.locator('.dial-target').textContent(), '20.5°');
+  assert.equal(await page.locator('.rm-says').textContent(), 'Next change: 16° at 22:00.');
+  assert.equal(await page.locator('.keep .hs-chip.on').textContent(), 'Until 22:00');
+  const warmer = page.getByRole('button', { name: 'Living room warmer' });
+  await warmer.click();
+  await warmer.click();
+  await warmer.click();
+  await page.getByRole('button', { name: 'Living room cooler' }).click();
+  assert.equal(await page.locator('.dial-target').textContent(), '21.5°', 'shown at once');
+  assert.equal(await page.locator('.rm-says').textContent(), '21.5° until 22:00, then back to its schedule.');
+  assert.equal(asked(calls).length, 0, 'nothing sent while still tapping');
+  await toast(page, 'Living room: 21.5° for 12.3 hours');
+  assert.deepEqual(asked(calls), [{ radiator: 'trv-living', boost: { temperature: 21.5, minutes: 739 } }]);
+
+  // A different time for the same temperature; then for good.
+  await page.locator('.keep .hs-chip', { hasText: '2 hours' }).click();
+  await toast(page, 'Living room: 21.5° for 2 hours');
+  assert.equal(await page.locator('.rm-says').textContent(), '21.5° for another 2 h, then back to its schedule.');
+  await page.locator('.keep .hs-chip', { hasText: 'Until changed' }).click();
+  await toast(page, 'Living room: 21.5° until you change it');
+  assert.deepEqual(asked(calls).at(-1), { radiator: 'trv-living', temperature: 21.5 });
+  assert.equal(await page.locator('.rm-says').textContent(), 'Held at 21.5° until you change it.');
+
+  // Turned by its ring, and sent when the room is left rather than lost.
+  const box = await page.locator('.dial-face').boundingBox();
+  const at = (deg, rad = 117) => [box.x + (150 + rad * Math.cos((deg * Math.PI) / 180)) * (box.width / 300), box.y + (146 + rad * Math.sin((deg * Math.PI) / 180)) * (box.width / 300)];
+  await page.mouse.move(...at(135 + 270 * (11.5 / 15)));
+  await page.mouse.down();
+  await page.mouse.move(...at(135 + 270 * (10 / 15)), { steps: 4 });
+  await page.mouse.move(...at(135 + 270 * (8 / 15)), { steps: 4 });
+  assert.equal(await page.locator('.dial-target').textContent(), '18°');
+  await page.mouse.up();
+  await page.getByRole('button', { name: 'Back to all rooms' }).click();
+  await toast(page, 'Living room: 18° until you change it');
+
+  await page.locator('.hr-row[data-id="trv-living"] .hr-id').click();
+  await page.getByRole('button', { name: 'Turn off' }).click();
+  await toast(page, 'Living room: off');
+  assert.equal(await page.locator('.dial-target').textContent(), 'Off');
+  // From off, + starts from its manual temperature, not from the frost one.
+  await page.getByRole('button', { name: 'Living room warmer' }).click();
+  assert.equal(await page.locator('.dial-target').textContent(), '18°');
+  await page.getByRole('button', { name: 'Back to schedule' }).click();
+  await toast(page, 'Living room: back on schedule');
+  await page.waitForTimeout(1500);
+  assert.deepEqual(sets(calls).at(-1).params, { workMode: '2' }, 'and the turn before it was dropped');
+  assert.deepEqual(problems, []);
+  await ctx.close();
+});
+
+test('the week: a change goes to the days that were the same, and only when saved; Undo puts the old one back', async () => {
+  const { ctx, page, calls, problems } = await openHeating();
+  await page.locator('.hr-row[data-id="trv-living"] .hr-id').click();
+  // It opens on now: Friday's daytime, which is the same Monday to Friday.
+  await page.locator('.ed h2', { hasText: 'Friday, 07:00 to 22:00' }).waitFor();
+  assert.equal(await page.locator('.ed .hs-seg.on').textContent(), 'Mon to Fri');
+  assert.equal(await page.locator('.wk-day.linked').count(), 5);
+  await page.getByRole('button', { name: 'Temperature up' }).click();
+  await page.getByRole('button', { name: 'Starts down' }).click();
+  await page.getByRole('button', { name: 'Starts down' }).click();
+  await page.locator('.ed h2', { hasText: 'Friday, 06:30 to 22:00' }).waitFor();
+  assert.deepEqual(await page.locator('.wk-day[data-day="tues"] em').allTextContents(), ['16°', '21°', '16°'], 'Tuesday follows');
+  assert.deepEqual(await page.locator('.wk-day[data-day="sat"] em').allTextContents(), ['16°', '20.5°'], 'Saturday doesn\'t (and its last hour is too short for a number)');
+  assert.equal(asked(calls).length, 0);
+
+  // Drag where the evening starts: 22:00 to 20:00.
+  const strip = await page.locator('.wk-day.on .day').boundingBox(), grip = page.locator('.wk-day.on .grip').nth(1);
+  const g = await grip.boundingBox();
+  await page.mouse.move(g.x + g.width / 2, g.y + g.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(strip.x + (strip.width * 20) / 24, g.y + g.height / 2, { steps: 5 });
+  await page.mouse.up();
+  await page.locator('.ed h2', { hasText: 'Friday, 20:00 to midnight' }).waitFor();
+
+  // Another stretch on Saturday, for Saturday only.
+  await page.locator('.wk-day[data-day="sat"] .blk').nth(1).click();
+  await page.locator('.ed .hs-seg.on', { hasText: 'Sat and Sun' }).waitFor();
+  await page.locator('.ed .hs-seg', { hasText: 'Just Sat' }).click();
+  await page.getByRole('button', { name: 'Add a change' }).click();
+  await page.locator('.ed h2', { hasText: 'Saturday, 16:00 to 23:00' }).waitFor();
+
+  await page.getByRole('button', { name: 'Save schedule' }).click();
+  await toast(page, 'Living room: new schedule saved for Monday, Tuesday, Wednesday, Thursday, Friday and Saturday');
+  const saved = sets(calls).at(-1).params;
+  assert.equal(readDay(saved.mon), '00:00 16, 06:30 21, 20:00 16');
+  assert.equal(readDay(saved.fri), '00:00 16, 06:30 21, 20:00 16');
+  assert.equal(readDay(saved.sat), '00:00 16, 08:30 20.5, 16:00 18.5, 23:00 16');
+  assert.equal(readDay(saved.sun), '00:00 16, 08:30 20.5, 23:00 16', 'all seven days are always sent');
+  assert.deepEqual(Object.keys(asked(calls).at(-1).week), ['mon', 'tues', 'wed', 'thur', 'fri', 'sat'], 'the relay is only given the changed ones');
+  assert.equal(await page.getByRole('button', { name: 'Save schedule' }).count(), 0);
+
+  await page.locator('.toast button', { hasText: 'Undo' }).click();
+  await toast(page, 'Living room: old schedule put back');
+  assert.equal(readDay(sets(calls).at(-1).params.sat), '00:00 16, 08:30 20.5, 23:00 16');
+
+  // Left without saving: nothing is sent, and it can be gone back to.
+  await page.locator('.ed h2').waitFor();
+  await page.getByRole('button', { name: 'Remove' }).click();
+  await page.getByRole('button', { name: 'Back to all rooms' }).click();
+  await toast(page, 'Living room\'s schedule wasn\'t saved');
+  await page.locator('.toast button', { hasText: 'Go back' }).click();
+  await page.getByRole('button', { name: 'Discard' }).click();
+  assert.equal(await page.getByRole('button', { name: 'Discard' }).count(), 0);
+  assert.equal(asked(calls).length, 2);
+  assert.deepEqual(problems, []);
+  await ctx.close();
+});
+
+test('the whole house: Boost all keeps the nursery at 20° or below, and Away holds every room until a time', async () => {
+  const { ctx, page, calls, problems } = await openHeating({ house: true });
+  await page.getByRole('button', { name: 'Boost all' }).click();
+  await page.locator('.sh-card p', { hasText: 'Nursery stops at 20°.' }).waitFor();
+  await page.getByRole('button', { name: 'Boost to 21° until 10:41' }).click();
+  await toast(page, 'Nursery: 20° for 1 hour');
+  assert.deepEqual(asked(calls).map((c) => [c.radiator.length, c.boost]), [[7, { temperature: 21, minutes: 60 }], ['h-nursery'.length, { temperature: 20, minutes: 60 }]]);
+  assert.equal(await page.locator('.hr-boost.on').count(), 8);
+
+  await page.getByRole('button', { name: 'Away' }).click();
+  await page.locator('.hs-sheet .hs-chip', { hasText: '1 week' }).click();
+  await page.getByRole('button', { name: 'Cooler' }).click();
+  await page.getByRole('button', { name: /^Hold 13\.5° until 09:41 on Fri$/ }).click();
+  await toast(page, 'Every room: 13.5° for 1 week');
+  assert.equal(await state(page, 'h-kitchen'), 'At 13.5° for 7 days');
+  await page.getByRole('button', { name: 'Put 8 rooms back on schedule' }).click();
+  await toast(page, '8 rooms: back on schedule');
+  assert.equal(await page.locator('.hr-boost.on').count(), 0);
+  assert.deepEqual(problems, []);
+  await ctx.close();
+});
+
+test('costs: each room\'s share, against the gas meter; radiator sizes change them and are kept', async () => {
+  const { ctx, page, problems } = await openHeating({ settings: fuseSettings(NOW), fuse: true, house: true, boiler: boiler() });
+  await page.getByRole('button', { name: 'Costs' }).click();
+  await page.locator('.co-row').first().waitFor();
+  assert.equal(await page.locator('.co-row').count(), 9, 'eight rooms and the bathroom');
+  await page.locator('.hs-seg', { hasText: '7 days' }).click();
+  await page.locator('.co-how', { hasText: /6 of the 7 days add up to your gas meter, less 6 kWh a day for hot water and cooking/ }).waitFor();
+  const total = await page.locator('.co-sum b').textContent();
+  const pence = async (id) => { const t = await page.locator(`.co-row[data-id="${id}"] b`).textContent(); return t.startsWith('£') ? Math.round(Number(t.slice(1)) * 100) : parseInt(t, 10); };
+  const before = await pence('h-kitchen');
+  await page.getByRole('button', { name: 'Radiator sizes' }).click();
+  await page.locator('.sz-row[data-id="h-kitchen"] .hs-seg', { hasText: 'Extra large' }).click();
+  await page.locator('.sh-close').click();
+  assert.ok(await pence('h-kitchen') > before * 1.5, 'a bigger radiator, a bigger share');
+  assert.ok(Math.abs(parseFloat(total.slice(1)) - parseFloat((await page.locator('.co-sum b').textContent()).slice(1))) < 0.8, 'of about the same total');
+  const kept = await page.evaluate(() => JSON.parse(localStorage.getItem('wallpanel.settings.v1')).heating);
+  assert.deepEqual(kept.sizes, { 'h-kitchen': 'xl' });
+  assert.deepEqual(problems, []);
+  await ctx.close();
+});
+
+test('nothing recorded yet, and a relay from before all this: both say what to do, and temperatures still work', async () => {
+  let { ctx, page, calls, problems } = await openHeating({ heatLog: false });
+  await page.getByRole('button', { name: 'Costs' }).click();
+  await page.locator('.hs-empty', { hasText: 'they need the boiler rule on' }).waitFor();
+  await ctx.close();
+
+  ({ ctx, page, calls, problems } = await openHeating({ oldRelay: true }));
+  await page.locator('.hs-note', { hasText: 'need the newer relay' }).waitFor();
+  assert.equal(await page.locator('.hr-boost').count(), 0);
+  assert.equal(await page.getByRole('button', { name: 'Costs' }).count(), 0);
+  await page.locator('.hr-row[data-id="trv-living"] .hr-id').click();
+  await page.getByRole('button', { name: 'Living room warmer' }).click();
+  await toast(page, 'Living room: 21° until you change it');
+  assert.deepEqual(asked(calls), [{ radiator: 'trv-living', temperature: 21 }]);
+  assert.equal(calls.filter((c) => c.url?.endsWith('/usage')).length, 0);
+  assert.deepEqual(problems, []);
+  await ctx.close();
+});
+
+test('when eWeLink fails: a change that didn\'t go through says why and is put back, and the screen says what is wrong', async () => {
+  let { ctx, page } = await openHeating({ fail: new Set(['radiator-offline']) });
+  await page.getByRole('button', { name: /^Boost Living room/ }).click();
+  await toast(page, /Living room wasn't changed: .*didn't take the change/);
+  assert.equal(await state(page, 'trv-living'), 'Warming to 20.5°');
+  await ctx.close();
+
+  ({ ctx, page } = await openPanel(env, { radiators: true, fail: new Set(['radiators']) }));
+  await page.locator('#tiles .indoor .dot.error').waitFor();
+  await page.locator('#dock .b-heat').click();
+  await page.locator('#heating .hs-note .bad', { hasText: 'eWeLink error 500: internal error' }).waitFor();
+  await ctx.close();
+});
+
+test('everything fits, at both sizes, and it closes by itself when left', async () => {
+  for (const viewport of [{ width: 1280, height: 800 }, { width: 960, height: 600 }]) {
+    const { ctx, page, problems } = await openHeating({ house: true, settings: fuseSettings(NOW), fuse: true, boiler: boiler(), viewport });
+    const fits = async (what) => {
+      const over = await page.evaluate(() => {
+        const body = document.querySelector('#heating .hs-body'), out = [];
+        if (body.scrollHeight > body.clientHeight + 1) out.push(`body ${body.scrollHeight} > ${body.clientHeight}`);
+        for (const el of document.querySelectorAll('#heating button, #heating h1, #heating h2, #heating .hr-state, #heating .co-row')) {
+          const b = el.getBoundingClientRect();
+          if (b.width && (b.right > innerWidth + 1 || b.bottom > innerHeight + 1 || b.left < -1 || b.top < -1)) out.push(`${el.className || el.tagName} "${el.textContent.slice(0, 30)}"`);
+        }
+        return out;
+      });
+      assert.deepEqual(over, [], `${what} at ${viewport.width}`);
+    };
+    await fits('rooms');
+    await page.locator('.hr-row[data-id="h-nursery"] .hr-id').click();
+    await page.getByRole('button', { name: 'Temperature up' }).click();
+    await fits('a room');
+    await page.getByRole('button', { name: 'Discard' }).click();
+    await page.getByRole('button', { name: 'Back to all rooms' }).click();
+    await page.getByRole('button', { name: 'Costs' }).click();
+    await fits('costs');
+    await page.getByRole('button', { name: 'Radiator sizes' }).click();
+    await fits('sizes');
+    assert.deepEqual(problems, []);
+    await ctx.close();
+  }
+  const { ctx, page } = await openHeating({ clock: 'install' });
+  await page.clock.runFor(170e3);
+  assert.ok(await page.locator('#heating').isVisible());
+  await page.clock.runFor(15e3);
+  assert.ok(await page.locator('#heating').isHidden());
+  await ctx.close();
+});

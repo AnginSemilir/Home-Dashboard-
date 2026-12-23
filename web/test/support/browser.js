@@ -27,6 +27,9 @@ export async function openPanel(env, {
   style, theme, geolocation, spotify, touch, readingsUntil, brightUntil, glow, brightAccount, fuse, fuseUntil, fuseNoGas, fuseNoElec, fuseView = 'D', fuseFuel = 'both',
   radiators, // true: the radiators relay is set up (mocks.js runs the real relay in front of a fake eWeLink)
   boiler, // the relay's boiler rule state (mocks.js)
+  house, // true: eight valves with their own weeks, rather than five
+  oldRelay, // true: a relay from before boosts, schedules and the heating log
+  heatLog, // false: a relay that has recorded nothing yet
 } = {}) {
   // `geolocation`: { latitude, longitude } the tablet reports (location allowed); by default it's refused.
   const ctx = await env.browser.newContext({ viewport, userAgent, timezoneId: 'Europe/London', locale: 'en-GB', serviceWorkers: 'block',
@@ -37,7 +40,7 @@ export async function openPanel(env, {
   page.on('pageerror', (e) => problems.push(e.message));
   if (clock === 'install') await page.clock.install({ time: now });
   else await page.clock.setFixedTime(now);
-  const calls = await installMocks(page, { now, dayStart: dayStartOf(now), fail, xss, kiaReading, homeMiniStopsAt, readingsUntil, brightUntil, glow, brightAccount, fuseUntil, fuseNoGas, fuseNoElec, boiler });
+  const calls = await installMocks(page, { now, dayStart: dayStartOf(now), fail, xss, kiaReading, homeMiniStopsAt, readingsUntil, brightUntil, glow, brightAccount, fuseUntil, fuseNoGas, fuseNoElec, boiler, house, oldRelay, heatLog });
   // PANEL_STYLE / PANEL_THEME run the whole suite in another look (CI runs every style).
   style ??= process.env.PANEL_STYLE;
   theme ??= process.env.PANEL_THEME;

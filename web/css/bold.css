@@ -445,10 +445,12 @@ svg { display: block; }
   box-shadow: 0 10px 30px rgb(0 0 0 / 0.45);
 }
 .dock > :nth-child(2) { grid-column: 2; } .dock > :nth-child(3) { grid-column: 3; }
-.dock > :nth-child(4) { grid-column: 4; } .dock > :nth-child(5) { grid-column: 5; }
+.dock > :nth-child(4) { grid-column: 4; } .dock > :nth-child(5) { grid-column: 5; } .dock > :nth-child(6) { grid-column: 6; }
+.dock .b-heat .d-text { text-align: left; }
 
 /* ---------- Dock ---------- */
 .dock { grid-area: dock; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: var(--gap); }
+.dock.six { grid-template-columns: repeat(6, minmax(0, 1fr)); }
 .dock button {
   height: 4.2em; border-radius: var(--radius); background: var(--card); box-shadow: var(--card-shadow);
   display: flex; align-items: center; justify-content: center; gap: 0.6em; padding: 0 0.8em;
@@ -458,6 +460,7 @@ svg { display: block; }
 .dock .d-ico { flex: none; display: grid; place-items: center; }
 .dock button:active, .tile:active, .cam:active { background: var(--card-2); }
 .dock svg { width: 1.3em; height: 1.3em; flex: none; color: var(--muted); }
+.dock .b-heat.warm svg { color: var(--warm); }
 /* The music button while Spotify plays: artwork, title and artist. */
 .dock .d-text { display: flex; flex-direction: column; min-width: 0; line-height: 1.2; }
 .dock .d-label, .dock .d-sub { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -576,28 +579,6 @@ svg { display: block; }
 .st-empty { grid-column: 1 / -1; padding: 0.8em 0; color: var(--muted); }
 
 /* ---------- Radiators (Sonoff TRVZB): the pop-up from the Indoor tile ---------- */
-.rd-card { width: min(52em, 94vw); }
-.rd-rows { margin-top: 0.6em; }
-.rd-boiler { margin-top: 0.5em; padding: 0.45em 0.75em; border-radius: 10px; background: var(--card-2); color: var(--muted); font-size: 0.95em; display: flex; align-items: center; gap: 0.4em; }
-.rd-boiler.on { color: var(--text); font-weight: 600; }
-.rd-boiler svg { width: 1.1em; height: 1.1em; flex: none; color: var(--warm); }
-.rd-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; column-gap: 1.1em; padding: 0.55em 0; border-top: 1px solid var(--line); }
-.rd-row:first-child { border-top: 0; }
-.rd-row.busy { opacity: 0.6; }
-.rd-what { min-width: 0; }
-.rd-name { font-size: 1.1em; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.rd-now { color: var(--muted); font-size: 0.9em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
-.rd-now .bad { color: var(--bad-ink); font-weight: 600; }
-.rd-set { display: flex; align-items: center; gap: 0.3em; }
-.rd-step { width: max(2.6em, 40px); height: max(2.6em, 40px); border: 0; border-radius: 50%; background: var(--card-2); color: var(--text); font: inherit; font-size: 1.3em; font-weight: 600; line-height: 1; cursor: pointer; }
-.rd-step:active { filter: brightness(1.25); }
-.rd-step:disabled, .rd-modes .fz-seg:disabled { opacity: 0.35; cursor: default; }
-.rd-target { min-width: 3.4em; text-align: center; font-size: 1.55em; font-weight: 650; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
-.rd-target.pending { color: var(--accent); }
-.rd-modes .fz-seg { min-height: 36px; padding: 0 0.7em; font-size: 0.85em; }
-@media (max-width: 640px) { .rd-row { grid-template-columns: minmax(0, 1fr) auto; row-gap: 0.35em; } .rd-modes { grid-column: 1 / -1; justify-self: start; } }
-.rd-now .heat { display: inline-flex; align-items: center; gap: 0.25em; vertical-align: top; color: var(--warm); font-weight: 600; }
-.rd-now .heat svg { width: 1em; height: 1em; flex: none; }
 
 /* ---------- When you use electricity: the clock button beside it, and its pop-up ---------- */
 .price .usage-btn {

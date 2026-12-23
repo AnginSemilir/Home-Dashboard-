@@ -1,6 +1,6 @@
 # Radiators: Sonoff TRVZB valves, on the panel and in Claude
 
-If your radiators have **Sonoff TRVZB** smart valves in the **eWeLink** app, the panel can show every room's temperature and change it. **Claude** can too: you can ask "which rooms are cold?" or "set the living room to 21". Both go through a small relay of your own on Cloudflare's free plan. Nothing at home has to stay switched on.
+If your radiators have **Sonoff TRVZB** smart valves in the **eWeLink** app, the panel gets a **Heating** screen: every room's day at a glance, one-tap boosts, a dial and a weekly schedule for each room, and what each room costs. **Claude** can control them too: you can ask "which rooms are cold?" or "warm the living room for an hour". Both go through a small relay of your own on Cloudflare's free plan. Nothing at home has to stay switched on.
 
 It costs nothing. eWeLink charges for its own website, its IFTTT link and its AI connector, but its **developer app** for individuals is free. That's what the relay signs in with.
 
@@ -9,13 +9,39 @@ The research behind this, with sources, is in [research/2026-12-06-ewelink-trvzb
 ## What you see
 
 - **The Indoor tile** keeps showing your Nest thermostat, and adds how many radiators are heating (*Heating · 2/5 rads on*). Without a Nest, the tile is called **Radiators** and shows the coolest to the warmest room (*17–20°*).
-- **Tap the tile** for the radiators, one row each:
-  - the room's temperature now, a flame while the valve is open, and warnings for a **low battery** or a radiator that's **offline**;
-  - **− and +** change the target by half a degree. Tap as many times as you like: the change is sent 1.5 seconds after the last tap;
-  - **Schedule / Manual / Off**: *Schedule* follows the schedule you set in the eWeLink app, *Manual* holds the temperature you chose, and *Off* only stops the room getting very cold (the valve's frost temperature, usually 7°).
-- **Changing a temperature puts that radiator on Manual**, so it stops following its schedule. Tap **Schedule** to put it back. Claude does the same and says so.
+- **The Heating button** at the bottom of the panel says what the boiler is doing. Tap it (or the Indoor tile) for the Heating screen.
 
-The panel checks the radiators every 5 minutes (every 15 at night), and again each time you open them. A radiator only warms up when the boiler is heating.
+![The Heating screen](img/heating.jpg)
+
+**Every room, on one clock.** The shape is the temperature planned through the day, the line is what the room has really been, and the orange strip is when its radiator was on while the boiler ran. The number on the right is roughly what the room has cost today.
+
+- **Boost a room:** tap its flame button. It warms to the temperature on the button for an hour, then goes back by itself. **Stop** ends it early.
+- **Boost all** warms every room for a while. **Away** turns every room down until a time you pick, up to a week.
+- **Tap a room** to change it.
+
+**One room.** On the left is now, on the right is its week.
+
+- **Turn the dial** (or tap − and +) for a temporary change. Pick how long it lasts: an hour, two hours, until the schedule's next change, or until you change it. The change is sent about a second after you stop.
+- **Back to schedule** and **Turn off** do what they say. *Off* only stops the room getting very cold (the valve's frost temperature, usually 7°).
+- **To change the schedule, tap a stretch of a day.** Change its temperature or when it starts, or drag its edge. *Add a change* splits it in two, and *Remove* takes it out (a valve holds up to six stretches a day). A change goes to the days that already had the same schedule, such as Monday to Friday. You can pick just that day, or every day. Nothing is sent until you press **Save schedule**, and then **Undo** puts the old one back.
+
+**Costs.** What each room's heating has cost today, over 7 days and this month. See *How the costs are worked out*, below.
+
+A room called *Nursery* or *Baby* is never boosted above 20° by one tap or by Boost all, and the screen says so if you set it higher. The Lullaby Trust advises 16–20° for a room a baby sleeps in.
+
+The panel checks the radiators every 5 minutes (every 15 at night), and every minute while the Heating screen is open. A radiator only warms up when the boiler is heating.
+
+Boosts are ended by the relay, not the panel, so they end even if the tablet is off. If someone changes the room by hand in the meantime (on the valve, or in the eWeLink app), the boost is forgotten and their change stays.
+
+### How the costs are worked out
+
+They are **estimates**. Gas is metered for the whole house, so there's no reading for a room.
+
+1. The relay notes how long each radiator is on while the boiler runs. This needs **the boiler rule** (*The boiler*, below) and starts from the day you turn it on. It keeps two months.
+2. The panel multiplies that by how much heat a radiator of that size gives with water at about 50–55°C. Check the sizes: Heating → **Costs** → **Radiator sizes**. Every room starts as *Medium*.
+3. If your gas readings come from **Fuse**, each day's rooms are scaled to add up to the day's real gas, less an amount for hot water and cooking (6 kWh a day unless you change it). Days with no reading yet are scaled like recent ones. Without Fuse, the figures rest on the radiator sizes alone, at 8.5p a kWh.
+
+A radiator with no valve, like a bathroom towel rail, counts as on whenever the boiler is. Set its size, or *None*. The daily standing charge isn't included.
 
 ## Set up (about 30 minutes, plus a wait of 1–2 working days)
 
@@ -34,7 +60,7 @@ You'll need the eWeLink account your radiators are in, and a free Cloudflare acc
 3. Open [relay/radiators-relay.js](../relay/radiators-relay.js) on GitHub and press **Copy raw file** (the two squares, top right). In Cloudflare's editor, select everything, paste, then **Deploy**.
 4. Note the worker's address, like `https://radiators-relay.yourname.workers.dev`.
 5. **Somewhere to keep the sign-in:** **Storage & Databases → KV → Create**. Name it `radiators` → **Create**. Then go back to the worker → **Settings → Bindings → Add → KV namespace**. Set the variable name to `TOKENS` and the namespace to `radiators` → **Add** (or **Deploy**).
-6. **A regular check-up:** worker → **Settings → Trigger events → Add → Cron triggers**. Enter `*/2 * * * *` (every 2 minutes) → **Add**. It keeps the eWeLink sign-in fresh even if nothing uses the radiators for weeks. It also runs the boiler rule, if you use it (*The boiler*, below). Without the boiler rule, once a day is enough: `17 4 * * *`.
+6. **A regular check-up:** worker → **Settings → Trigger events → Add → Cron triggers**. Enter `*/2 * * * *` (every 2 minutes) → **Add**. It keeps the eWeLink sign-in fresh even if nothing uses the radiators for weeks. It also ends boosts, and runs the boiler rule if you use it (*The boiler*, below).
 
 ### 3. Create your eWeLink app and give the relay its secrets
 
@@ -68,11 +94,12 @@ Like the Fuse relay, nothing needs changing in the repository: the panel already
 2. **Name**: *Home radiators*. **URL**: your worker's address followed by `/mcp/` and your access key, like `https://radiators-relay.yourname.workers.dev/mcp/YOURKEY`. The setup page shows it ready to copy. Leave the OAuth settings empty.
 3. **Add**, then turn it on in a chat. Try *"What are my radiators at?"* or *"Put the kitchen back on its schedule"*.
 
-Claude gets five tools:
+Claude gets six tools:
 
 - **list_radiators**: the temperatures, targets, modes and batteries;
 - **set_radiator_temperature**: a temperature for one radiator or all of them, which puts them on Manual;
 - **set_radiator_mode**: *schedule*, *manual* or *off*;
+- **boost_radiator**: a temperature for a while, for one radiator or all of them, then back by itself (*"warm the spare room until 5"*);
 - **get_radiator_schedule**: a valve's weekly schedule, day by day;
 - **set_radiator_schedule**: replace some days of it (*"make the kitchen 21 from 6 to 8 every evening"*). The relay reads the schedule first, leaves the other days alone, and reads it back to check it was kept. The answer shows it before and after.
 
@@ -88,7 +115,7 @@ On its own, a radiator valve can only shut its radiator. It can't start the boil
 - **The boiler only runs when a room needs heat,** and every room with a valve can start it, not just the Nest's room.
 - **It doesn't flick on and off.** Once the boiler is on, it stays on for at least 4 minutes, and once it's off, it rests for at least 4.
 
-The panel's Radiators pop-up shows what it's doing (*Boiler on: Kitchen and Living room are heating*), and so does Claude.
+The Heating screen shows what it's doing (*Boiler on for Kitchen and Living room*), and so does Claude.
 
 ### Before you turn it on
 
@@ -127,6 +154,7 @@ It uses the Google sign-in you already made for the panel (docs/google.md).
 - `BOILER_OFF_C` (default 16): this also keeps the Nest's room at least that warm
 - `BOILER_FALLBACK_C` (default 18)
 - `BOILER_CALLERS`: only these radiators can start the boiler. Use their names, separated by commas, like `Living room, Kitchen`.
+- `HOME_TZ` (default `Europe/London`): your time zone, for each day's heating minutes
 
 ### What happens when something goes wrong
 
@@ -142,14 +170,18 @@ It uses the Google sign-in you already made for the panel (docs/google.md).
 ## Limits and upkeep
 
 - **50,000 calls a month.** That's the limit for eWeLink's free developer app. The relay reuses each answer for 30 seconds, and the panel checks every 5 minutes, which comes to about 9,000 calls a month. The boiler rule, every 2 minutes, adds about 21,600, so about 31,000 in all. Asking Claude adds a few each time. If the limit runs out, the panel and Claude say so until the next month starts, and the Nest becomes a plain thermostat.
-- **Google's limits are generous for this.** A thermostat can be changed 100 times an hour, and the rule only changes it when the boiler should go on or off. The relay also saves to its KV store only when something has changed, well within the free plan's 1,000 writes a day.
+- **Google's limits are generous for this.** A thermostat can be changed 100 times an hour, and the rule only changes it when the boiler should go on or off. The relay saves to its KV store when a radiator starts or stops heating, and at least every 10 minutes. At most that's once per run of the trigger, or 720 a day, within the free plan's 1,000.
 - **The sign-in renews itself.** eWeLink's sign-in lasts 30 days and the relay renews it a week before it ends. The daily trigger does this even when nothing has used it. If it ever lapses (for example the trigger was removed and nothing used it for 60 days), the panel says so. Open the setup page and press **Connect eWeLink** again.
 - **The eWeLink app lasts a year.** eWeLink says an app made with a personal developer account is valid for one year and doesn't renew by itself. Put a reminder in your calendar. When it runs out, check the app in eWeLink's console, or make a new one with the same Redirect URL. Then update `EWELINK_APP_ID` and `EWELINK_APP_SECRET` and press **Connect eWeLink** again.
+
+## Updating the relay
+
+The panel updates itself, but the relay is a copy in your own Cloudflare account. When the panel says it needs a newer one: open [relay/radiators-relay.js](../relay/radiators-relay.js), press **Copy raw file**, then Cloudflare → your worker → **Edit code** → select everything, paste, **Deploy**. Your secrets, sign-ins and history stay. The setup page shows the version. If the update gave Claude new tools, disconnect and reconnect the connector to see them.
 
 ## Keeping it private
 
 - **The access key is the only thing between the internet and your radiators.** It's in Claude's connector address, so treat that address like a password. Don't paste it anywhere public or show it in a screenshot. To change the key, generate a new one, update `ACCESS_KEY` on Cloudflare, the panel's Settings and Claude's connector.
-- **The relay keeps only the eWeLink sign-in** (in the KV namespace), and passes only what the panel and Claude need: the radiators' readings and the changes you make. It can't see or change any other device on your eWeLink account, and it never sees your eWeLink password, which you type into eWeLink's own page.
+- **The relay keeps only the sign-ins, any boosts under way, and how long each room was heated** each day for two months (in the KV namespace). It passes only what the panel and Claude need: the radiators' readings and the changes you make. It can't see or change any other device on your eWeLink account, and it never sees your eWeLink password, which you type into eWeLink's own page.
 - `/radiators` only answers your panel's page **and** needs the key. The setup page and Claude's address need the key. Everything else gets *Not found*.
 - **To switch it all off**, delete the worker on Cloudflare (or delete the app in eWeLink's console).
 

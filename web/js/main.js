@@ -15,7 +15,8 @@ import { Nest, LiveStream, parseThermostat, parseCamera } from './nest.js';
 import { fetchEvents } from './calendar.js';
 import { fetchWeather } from './weather.js';
 import { fetchKia } from './kia.js';
-import { Radiators, toStep, MODE_LABEL } from './radiators.js';
+import { Radiators, atLeast } from './radiators.js';
+import { HeatingScreen } from './heating-ui.js';
 import { actionFor, detectEnv, perform, musicApp, assistantApp, MUSIC_APPS } from './launcher.js';
 import * as ui from './ui.js';
 import { sunToday, themeFor, locate } from './sun.js';
@@ -50,7 +51,7 @@ export const state = {
   fuseDays: cache.fuseDays || {}, // Fuse's hourly bars for today and yesterday: { 'YYYY-MM-DD': { at, elec, gas, export, has } }
   fuseNewest: cache.fuseNewest || null, // { elec, gas }: when each fuel's newest reading ends (for the ⚙ checklist)
   fuseRanges: cache.fuseRanges || {}, // this month's daily bars and this year's monthly bars: { 'M:2026-10' | 'Y:2026': { at, pid, elec, gas, export, has, skipped } }
-  radiators: cache.radiators || null, // { list, at, boiler }: the radiator valves (and the boiler rule), from your relay
+  radiators: cache.radiators || null, // { list, at, boiler, version }: the radiator valves (and the boiler rule), from your relay
 };
 
 const persist = () => saveCache({
@@ -90,12 +91,12 @@ function renderAll() {
   else ui.renderPrice(refs, state.rates, now, state.status.rates, priceOpts(), tz);
   ui.renderTiles(refs, state, settings, now, tz, bv, fv);
   ui.renderCamera(refs, settings, state, live);
-  ui.renderDock(refs, settings);
+  ui.renderDock(refs, settings, radiators.configured ? { text: HeatingScreen.summary(state.radiators), on: !!state.radiators?.boiler?.calling } : null);
   renderMusic();
   ui.renderShopping(refs, state.shopping, state.status.shopping, shoppingInfo());
   renderStats();
   renderUsage();
-  renderRadiators();
+  heating?.render();
 }
 
 function shoppingInfo() {
@@ -203,7 +204,7 @@ function fuseAccount(now = Date.now()) {
  * month's days, last month's (the week before can start there: gas is estimated from it) and this year's months.
  * Real hourly gas needs none of it for the day.
  */
-async function loadFuseRange() {
+async function loadFuseRange({ gas = false } = {}) {
   if (!fuse.signedIn || !settings.fuse.premisesId || fuseRangeLoad.loading) return;
   const now = Date.now(), id = settings.fuse.premisesId, acc = fuseAccount(now);
   // The headline's gas needs the month's days (estimating the newest ones from the week before) unless it is today's
@@ -212,7 +213,8 @@ async function loadFuseRange() {
   const gasNeedsDays = (acc.fuels.gas && !(fuseChartView === 'D' && !acc.gasEven)) || gasAlone;
   const wanted = [];
   if (fuseChartView !== 'D' || gasNeedsDays) wanted.push(monthPeriod(now));
-  if (gasNeedsDays) wanted.push(monthPeriod(now, -1));
+  if (gas && !wanted.length) wanted.push(monthPeriod(now)); // the Heating screen compares the last weeks
+  if (gasNeedsDays || gas) wanted.push(monthPeriod(now, -1));
   if (fuseChartView === 'Y') wanted.push(yearPeriod(now));
   const stale = wanted.filter((p) => { const have = state.fuseRanges[p.key]; return !(have?.pid === id && now - have.at < FUSE_RANGE_FRESH); });
   if (!stale.length) return;
@@ -561,84 +563,56 @@ function openStats() {
 
 function closeStats() { ui.closeStats(refs); }
 
-// ---------- Radiators (Sonoff TRVZB, through your relay) ----------
-const radPending = {}; // id → °C tapped to but not sent yet
-const radBusy = {}; // id → true while a change is on its way
-const radTimers = {};
-let radLoading = false;
-const RAD_SEND_AFTER = 1500; // ms after the last + or − tap: several taps make one change
+// ---------- Radiators (Sonoff TRVZB, through your relay) and the Heating screen ----------
+let heatUse = null; // the relay's heating log (not kept: it's asked for when the screen opens)
+let heating;
 
-function renderRadiators() {
-  ui.renderRadiators(refs, state.radiators, state.status.radiators, { pending: radPending, busy: radBusy, loading: radLoading });
+function keepRadiators(r) { state.radiators = { list: r.radiators, at: r.at, boiler: r.boiler, version: r.version }; }
+
+async function refreshRadiators({ fresh = false } = {}) { keepRadiators(await radiators.list({ fresh })); }
+
+async function refreshHeatUse() {
+  if (!atLeast(state.radiators?.version, '1.4.0')) return;
+  heatUse = await radiators.usage();
 }
 
-async function refreshRadiators({ fresh = false } = {}) {
-  const r = await radiators.list({ fresh });
-  state.radiators = { list: r.radiators, at: r.at, boiler: r.boiler };
-}
+const heatingApi = {
+  settings, save,
+  data: () => state.radiators,
+  status: () => state.status.radiators,
+  usage: () => heatUse,
+  outside: () => state.weather?.now?.temp ?? null,
+  // The house's real gas, by day, when it comes from Fuse: this month and last.
+  gas: () => (useFuse() ? [monthPeriod(Date.now(), -1), monthPeriod(Date.now())].flatMap((p) => state.fuseRanges[p.key]?.gas || []) : []),
+  async change(who, change) {
+    const r = await radiators.set(who, change);
+    keepRadiators(r);
+    state.status.radiators = { ok: true, at: Date.now() };
+    return r;
+  },
+  done: () => { persist(); renderAll(); },
+  toast: (text, ms, action) => ui.toast(refs, text, ms, action),
+};
 
-async function openRadiators() {
-  ui.openRadiators(refs);
-  radLoading = !state.radiators;
-  renderRadiators();
-  // A fresh look from eWeLink each time it's opened (the relay otherwise reuses its answer for 30 s).
+/** Look again: what eWeLink says now, then how long each room has been on. */
+async function readHeating() {
   try {
     await refreshRadiators({ fresh: true });
     state.status.radiators = { ok: true, at: Date.now() };
+    heating.render();
+    await refreshHeatUse();
   } catch (e) {
     state.status.radiators = { error: describeError(e), at: Date.now(), stale: true };
   }
-  radLoading = false;
   persist();
   renderAll();
 }
 
-function closeRadiators() {
-  // Anything tapped but not sent yet goes now rather than being lost.
-  for (const id of Object.keys(radTimers)) {
-    clearTimeout(radTimers[id]);
-    delete radTimers[id];
-    if (radPending[id] != null) sendRadiator(id, { temperature: radPending[id] });
-  }
-  ui.closeRadiators(refs);
-}
-
-function nudgeRadiator(id, delta) {
-  const x = state.radiators?.list.find((r) => r.id === id);
-  if (!x) return;
-  // From Off (the frost temperature), the first tap starts from its manual temperature rather than 7°.
-  const from = radPending[id] ?? (x.mode === 'off' ? x.manualC ?? 20 : x.targetC ?? 20);
-  radPending[id] = toStep(from + (radPending[id] == null && x.mode === 'off' ? 0 : delta));
-  renderRadiators();
-  clearTimeout(radTimers[id]);
-  radTimers[id] = setTimeout(() => { delete radTimers[id]; sendRadiator(id, { temperature: radPending[id] }); }, RAD_SEND_AFTER);
-}
-
-function setRadiatorMode(id, mode) {
-  clearTimeout(radTimers[id]);
-  delete radTimers[id];
-  delete radPending[id];
-  sendRadiator(id, { mode });
-}
-
-async function sendRadiator(id, change) {
-  const name = state.radiators?.list.find((r) => r.id === id)?.name || 'Radiator';
-  radBusy[id] = true;
-  renderRadiators();
-  try {
-    const r = await radiators.set(id, change);
-    state.radiators = { list: r.radiators, at: r.at, boiler: r.boiler };
-    state.status.radiators = { ok: true, at: Date.now() };
-    ui.toast(refs, change.temperature != null ? `${name}: ${change.temperature.toFixed(1)}° (Manual)` : `${name}: ${MODE_LABEL[change.mode]}`);
-  } catch (e) {
-    ui.toast(refs, `${name} wasn't changed: ${describeError(e)}`, 7000);
-  } finally {
-    delete radBusy[id];
-    // A newer tap while this was on its way stays (its own timer sends it).
-    if (change.temperature == null || radPending[id] === change.temperature) delete radPending[id];
-    persist();
-    renderAll();
-  }
+function openHeating() {
+  if (live?.expanded) closeCamera();
+  heating.open();
+  readHeating();
+  if (useFuse()) loadFuseRange({ gas: true });
 }
 
 // ---------- Data sources ----------
@@ -929,6 +903,7 @@ function launch(button, hold) {
   const env = settings.panel.launcher === 'auto' ? detectEnv() : settings.panel.launcher;
   // With Spotify connected, a tap on the music button opens the controls (hold opens the app).
   if (button === 'music' && !hold && spotifyReady()) { openMusic(); return; }
+  if (button === 'heat') { openHeating(); return; }
   // Its sign-in ended (Spotify ends them after 6 months): say so, rather than quietly change.
   if (button === 'music' && !hold && musicApp(settings) === 'spotify' && settings.spotify.clientId && spotifyEnded()) {
     ui.toast(refs, 'Spotify\'s sign-in has ended (Spotify ends them after 6 months): ⚙ → Spotify → Connect Spotify. Hold the button to open the Spotify app.', 9000);
@@ -1137,6 +1112,7 @@ function updateNight() {
   if (show && ui.musicIsOpen(refs)) closeMusic(); // don't leave the bright pop-ups over the night screen
   if (show && ui.statsIsOpen(refs)) closeStats();
   if (show && ui.usageIsOpen(refs)) closeUsage();
+  if (show && heating.isOpen) heating.close();
   refs.night.classList.toggle('hidden', !show);
 }
 
@@ -1178,7 +1154,7 @@ async function boot() {
       if (key === 'cost' && useBright()) return explainBright();
       if (key === 'usage') return explain(state.status.homemini, homeMiniStaleWhy());
       if (key === 'cost') return explain(ui.worst(state.status.homemini, state.status.rates), homeMiniStaleWhy());
-      if (key === 'indoor' && radiators.configured) return openRadiators();
+      if (key === 'indoor' && radiators.configured) return openHeating();
       explain(state.status[{ indoor: 'thermostat', car: 'kia' }[key]]);
     },
     status: (key) => (key === 'weather' ? explainWeather() : key === 'rates' && useFuse() ? explainFuse() : key === 'rates' && useBright() ? explainBright() : explain(state.status[key])),
@@ -1189,9 +1165,6 @@ async function boot() {
     statsClose: closeStats,
     usage: openUsage,
     usageClose: closeUsage,
-    radClose: closeRadiators,
-    radNudge: nudgeRadiator,
-    radMode: setRadiatorMode,
     usagePeriod: setUsagePeriod,
     usageTap: tapUsageHour,
     usagePick: pickUsageHour,
@@ -1204,6 +1177,8 @@ async function boot() {
     shopAdd: addShopping,
     nightTap: () => { nightSnoozeUntil = Date.now() + 5 * 60e3; updateNight(); },
   });
+  heating = new HeatingScreen(heatingApi, tz);
+  refs.panel.after(heating.el); // under the pop-ups, the night screen and messages
   document.addEventListener('pointerdown', () => { lastTouch = Date.now(); }, true);
 
   // Spotify's sign-in comes back to the same address as Google's; each checks its own state.
@@ -1263,8 +1238,11 @@ async function boot() {
   source('spotify', refreshMusic, musicInterval, { enabled: spotifyReady, clear: () => { state.music = null; }, render: renderMusic })();
   source('kia', refreshKia, minutes(15), { staleAfter: 6 * 3600e3, enabled: () => !!(settings.kia.url && settings.kia.key), clear: () => { state.kia = null; } })();
   // Radiators: every 5 minutes (15 at night). The relay's free eWeLink app allows 50,000 calls a month.
-  source('radiators', refreshRadiators, () => (nightNow() ? 15 : 5) * 60e3, { staleAfter: 30 * 60e3, enabled: () => radiators.configured, clear: () => { state.radiators = null; } })();
+  source('radiators', refreshRadiators, () => (nightNow() ? 15 : 5) * 60e3, { staleAfter: 30 * 60e3, enabled: () => radiators.configured, clear: () => { state.radiators = null; heatUse = null; } })();
   refreshPlace();
+
+  // While the Heating screen is open, look every minute.
+  setInterval(() => { if (heating.isOpen && document.visibilityState === 'visible' && Date.now() - (state.radiators?.at || 0) > 50e3) readHeating(); }, 60e3);
 
   // Every second: clock + camera countdown. Every 30 s: price/chart (slot changes), staleness, night.
   setInterval(() => {
@@ -1280,7 +1258,7 @@ async function boot() {
     }
     if (ui.statsIsOpen(refs) && now - (refs.stats.touched || 0) > 120e3) closeStats();
     if (ui.usageIsOpen(refs) && now - (refs.usage.touched || 0) > 120e3) closeUsage();
-    if (ui.radiatorsIsOpen(refs) && now - (refs.rads.touched || 0) > 120e3) closeRadiators();
+    heating.tick(now);
   }, 1000);
   setInterval(() => { for (const s of Object.values(sources)) s.staleCheck(); applyTheme(); renderAll(); updateNight(); }, 30e3);
   let lastW = innerWidth, lastH = innerHeight;

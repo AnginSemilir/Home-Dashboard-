@@ -79,7 +79,7 @@ export function stateOf(r, now, tz = DEFAULT_TZ) {
   if (!r.online) return { key: 'offline', text: 'Offline: check its batteries' };
   if (r.boost) {
     const left = leftText(r.boost.until - now);
-    return r.boost.c <= (r.tempC ?? r.boost.c) && !r.heating ? { key: 'boost', text: `At ${deg(r.boost.c)} for ${left}` } : { key: 'boost', text: `Boost to ${deg(r.boost.c)}, ${left} left` };
+    return r.boost.c <= (r.tempC ?? r.boost.c) ? { key: 'boost', text: `At ${deg(r.boost.c)} for ${left}` } : { key: 'boost', text: `Boost to ${deg(r.boost.c)}, ${left} left` };
   }
   if (r.mode === 'off') return { key: 'off', text: 'Off' };
   if (r.mode === 'manual') return { key: r.heating ? 'heating' : 'held', text: `${r.heating ? 'Warming to' : 'Held at'} ${deg(r.targetC)}` };
@@ -225,3 +225,58 @@ export function datesFor(range, now, tz = DEFAULT_TZ) {
 /** "34p", "£1.84". */
 export const money = (p) => (p == null ? '–' : p < 99.5 ? `${Math.round(p)}p` : `£${(p / 100).toFixed(2)}`);
 export const hours = (min) => (min < 60 ? `${Math.round(min)} min` : `${(min / 60).toFixed(min < 600 ? 1 : 0)} h`);
+
+// ---------- Today, as drawn ----------
+/** A day as stretches: [{ from, to, c }] in minutes since midnight. */
+export const stretches = (day) => (day || []).map((p, i) => ({ from: p.at, to: day[i + 1]?.at ?? 1440, c: p.c }));
+
+/**
+ * What a room does today: its schedule (`kind` 'plan', with `past` on what's behind us), with anything that
+ * overrules it from now on: a 'boost' until it ends, or 'hold' and 'off' for the rest of the day.
+ */
+export function planToday(r, now, tz = DEFAULT_TZ) {
+  const min = minuteOf(now, tz);
+  const over = r.boost ? { from: min, to: Math.min(1440, min + Math.max(5, Math.round((r.boost.until - now) / 60e3))), c: r.boost.c, kind: 'boost' }
+    : r.mode === 'manual' ? { from: min, to: 1440, c: r.targetC, kind: 'hold' }
+      : r.mode === 'off' ? { from: min, to: 1440, c: null, kind: 'off' } : null;
+  const out = [];
+  for (const s of stretches(r.week?.[dayOf(now, tz)])) {
+    if (s.from < min) out.push({ ...s, to: Math.min(s.to, min), kind: 'plan', past: true });
+    const from = Math.max(s.from, over ? over.to : min);
+    if (s.to > from) out.push({ ...s, from, kind: 'plan' });
+  }
+  if (over && over.to > over.from) out.push(over);
+  return out.sort((a, b) => a.from - b.from);
+}
+
+/** Today's half hours from the relay's log, for one room: { temps: [{ min, c }|null], heat: [{ min, on }] } (minutes since midnight). */
+export function traceToday(trace, id, now, tz = DEFAULT_TZ) {
+  const temps = [], heat = [];
+  if (!trace) return { temps, heat };
+  const today = dayKey(now, tz), slot = trace.step / 60e3;
+  (trace.temps[id] || []).forEach((c, i) => {
+    const from = trace.start + i * trace.step;
+    if (dayKey(from, tz) !== today || from > now) return;
+    // The reading is the last one in its half hour, so it belongs at the end of it (or now).
+    const at = Math.min(minuteOf(from, tz) + slot, minuteOf(now, tz));
+    temps.push(c == null ? null : { min: at, c });
+    const on = trace.heat[id]?.[i] || 0;
+    if (on > 0) heat.push({ min: minuteOf(from, tz), on: Math.min(on, slot) });
+  });
+  return { temps, heat };
+}
+
+// ---------- Which days an edit is for ----------
+const WEEKDAYS = DAYS.slice(0, 5), WEEKEND = DAYS.slice(5);
+
+/** The choices for a day: just it, its half of the week, or every day. */
+export const scopesFor = (d) => [
+  { key: 'day', label: `Just ${DAY_SHORT[d]}`, days: [d] },
+  WEEKEND.includes(d) ? { key: 'half', label: 'Sat and Sun', days: WEEKEND } : { key: 'half', label: 'Mon to Fri', days: WEEKDAYS },
+  { key: 'all', label: 'Every day', days: DAYS },
+];
+
+/** The widest choice whose days already have this day's schedule: changing Tuesday usually means Monday to Friday. */
+export function usualScope(week, d) {
+  return [...scopesFor(d)].reverse().find((s) => s.days.every((x) => sameDay(tidyDay(week[x]), tidyDay(week[d])))).key;
+}
