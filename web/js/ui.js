@@ -28,6 +28,7 @@ const DOCK = [
   { id: 'music', label: 'Spotify', icon: 'music' }, // Spotify or Amazon Music: see renderDock
   { id: 'ai', label: 'Claude', icon: 'spark' }, // Claude or Gemini: see renderDock
   { id: 'assistant', label: 'Assistant', icon: 'mic' }, // the tablet's own voice assistant
+  { id: 'heat', label: 'Heating', icon: 'thermo' }, // the Heating screen, once radiators are set up
   { id: 'home', label: 'Home', icon: 'home' },
 ];
 
@@ -176,10 +177,11 @@ export function buildPanel(root, on) {
     const btn = b.id === 'music'
       ? h('button', { class: `b-${b.id}`, 'data-app': b.id }, h('span', { class: 'd-ico' }, icon(b.icon), h('img', { class: 'np-art', alt: '' })),
         h('span', { class: 'd-text' }, h('span', { class: 'd-label' }, b.label), h('span', { class: 'd-sub' })))
-      : h('button', { class: `b-${b.id}`, 'data-app': b.id }, h('span', { class: 'd-ico' }, icon(b.icon)), h('span', { class: 'd-label' }, b.label));
+      : h('button', { class: `b-${b.id}`, 'data-app': b.id }, h('span', { class: 'd-ico' }, icon(b.icon)),
+        b.id === 'heat' ? h('span', { class: 'd-text' }, h('span', { class: 'd-label' }, b.label), h('span', { class: 'd-sub' })) : h('span', { class: 'd-label' }, b.label));
     r.dockBtn[b.id] = btn;
     pressable(btn, () => on.launch?.(b.id, false), () => on.launch?.(b.id, true));
-    r.dock.append(btn);
+    if (b.id !== 'heat') r.dock.append(btn); // see renderDock
   }
 
   for (const [el, key] of [[r.clock, 'weather'], [r.cal, 'calendar'], [r.chart, 'rates'], [r.price, 'rates'], [r.shop, 'shopping']]) {
@@ -200,88 +202,8 @@ export function buildPanel(root, on) {
   r.music = buildMusic(on);
   r.stats = buildStats(on);
   r.usage = buildUsage(on);
-  r.rads = buildRadiators(on);
-  root.replaceChildren(r.panel, r.music.sheet, r.stats.sheet, r.usage.sheet, r.rads.sheet, r.night, r.toast, r.soundHint);
+  root.replaceChildren(r.panel, r.music.sheet, r.stats.sheet, r.usage.sheet, r.night, r.toast, r.soundHint);
   return r;
-}
-
-/** The radiators (Sonoff TRVZB): a pop-up from the Indoor tile, one row per radiator. */
-function buildRadiators(on) {
-  const rd = {};
-  rd.sub = h('div', { class: 'st-sub' });
-  rd.boiler = h('div', { class: 'rd-boiler hidden', role: 'status' });
-  rd.rows = h('div', { class: 'rd-rows' });
-  rd.msg = h('div', { class: 'st-msg', role: 'status' });
-  const close = h('button', { class: 'st-close', 'aria-label': 'Close' }, icon('close'));
-  close.addEventListener('click', () => on.radClose?.());
-  rd.card = h('div', { class: 'st-card rd-card' }, close, h('h2', {}, 'Radiators'), rd.sub, rd.boiler, rd.rows, rd.msg,
-    h('p', { class: 'st-note' }, 'Changing a temperature puts that radiator on ', h('b', {}, 'Manual'), ', so it stops following its schedule. Tap ',
-      h('b', {}, 'Schedule'), ' to put it back. ', h('b', {}, 'Off'), ' only keeps the room from getting very cold.'));
-  rd.sheet = h('div', { class: 'stats-sheet rads-sheet hidden', id: 'radiators', role: 'dialog', 'aria-label': 'Radiators' }, rd.card);
-  rd.rows.addEventListener('click', (e) => {
-    const b = e.target.closest('button[data-act]');
-    const id = b?.closest('[data-id]')?.dataset.id;
-    if (!b || !id || b.disabled) return;
-    if (b.dataset.act === 'up') on.radNudge?.(id, 0.5);
-    else if (b.dataset.act === 'down') on.radNudge?.(id, -0.5);
-    else on.radMode?.(id, b.dataset.act);
-  });
-  // As with the other pop-ups: a tap that started outside the card closes it.
-  rd.sheet.addEventListener('pointerdown', (e) => { rd.downOutside = e.target === rd.sheet; });
-  rd.sheet.addEventListener('click', (e) => { if (e.target === rd.sheet && rd.downOutside) on.radClose?.(); rd.downOutside = false; });
-  rd.card.addEventListener('pointerdown', () => { rd.touched = Date.now(); });
-  return rd;
-}
-
-export const radiatorsIsOpen = (r) => !r.rads.sheet.classList.contains('hidden');
-
-export function openRadiators(r) {
-  r.rads.sheet.classList.remove('hidden');
-  r.rads.touched = Date.now();
-}
-
-export function closeRadiators(r) { r.rads.sheet.classList.add('hidden'); }
-
-const degrees = (c) => (c == null ? '–' : `${c.toFixed(1)}°`);
-
-/**
- * `data`: { list, at } from the relay; `st`: its status; `pending`: { id: °C } the user has tapped to but
- * that isn't sent yet; `busy`: { id: true } while a change is on its way.
- */
-export function renderRadiators(r, data, st = {}, { pending = {}, busy = {}, loading = false } = {}, now = Date.now()) {
-  const rd = r.rads;
-  const list = data?.list || [];
-  rd.sub.textContent = data?.at ? `From eWeLink · updated ${ago(data.at, now)}` : 'From eWeLink';
-  const b = data?.boiler;
-  rd.boiler.classList.toggle('hidden', !b?.enabled);
-  rd.boiler.classList.toggle('on', !!b?.calling);
-  rd.boiler.replaceChildren(...(b?.enabled ? [b.calling ? icon('flame') : '', b.words || (b.calling ? 'Boiler on' : 'Boiler off')] : []));
-  if (!list.length) {
-    rd.rows.replaceChildren(h('div', { class: 'st-empty' }, loading ? 'Asking eWeLink…' : st?.error ? '' : data ? 'eWeLink didn\'t list any radiator valves. The relay\'s setup page shows what it did list (docs/radiators.md).' : 'Asking eWeLink…'));
-  } else {
-    rd.rows.replaceChildren(...list.map((x) => {
-      const want = pending[x.id];
-      const shown = want ?? x.targetC;
-      const why = [
-        x.tempC != null ? `${degrees(x.tempC)} now` : 'temperature not known',
-        x.heating ? h('span', { class: 'heat' }, icon('flame'), 'Heating') : null,
-        !x.online ? h('span', { class: 'bad' }, 'offline') : null,
-        x.battery != null && x.battery <= 20 ? h('span', { class: 'bad' }, `battery ${Math.round(x.battery)}%`) : null,
-      ].filter(Boolean);
-      const parts = [];
-      why.forEach((p, i) => { if (i) parts.push(' · '); parts.push(p); });
-      const off = !x.online || busy[x.id];
-      const mode = (m) => h('button', { class: `fz-seg${x.mode === m && want == null ? ' on' : ''}`, type: 'button', 'data-act': m, 'aria-pressed': String(x.mode === m && want == null), disabled: off }, { schedule: 'Schedule', manual: 'Manual', off: 'Off' }[m]);
-      return h('div', { class: `rd-row${busy[x.id] ? ' busy' : ''}`, 'data-id': x.id },
-        h('div', { class: 'rd-what' }, h('div', { class: 'rd-name' }, x.name), h('div', { class: 'rd-now' }, ...parts)),
-        h('div', { class: 'rd-set' },
-          h('button', { class: 'rd-step', type: 'button', 'data-act': 'down', 'aria-label': `${x.name} cooler`, disabled: off }, '−'),
-          h('span', { class: `rd-target${want != null ? ' pending' : ''}`, 'aria-live': 'polite' }, degrees(shown)),
-          h('button', { class: 'rd-step', type: 'button', 'data-act': 'up', 'aria-label': `${x.name} warmer`, disabled: off }, '+')),
-        h('div', { class: 'fz-segs rd-modes', role: 'group', 'aria-label': `${x.name} mode` }, mode('schedule'), mode('manual'), mode('off')));
-    }));
-  }
-  rd.msg.replaceChildren(st?.error ? h('span', { class: 'bad' }, st.error) : '');
 }
 
 /** The Spotify controls: a pop-up over the panel, opened from the music button. */
@@ -1276,7 +1198,13 @@ export function showFuseTip(r, hit, tz = DEFAULT_TZ) {
 const AI_ICON = { claude: 'spark', gemini: 'gem' };
 
 /** The music and assistant buttons say which app they open (and take its colour in the Ambient style). */
-export function renderDock(r, s) {
+/** `heat`: what the Heating button says under its name, or null when there are no radiators (the button isn't there). */
+export function renderDock(r, s, heat = null) {
+  r.dock.classList.toggle('six', heat != null);
+  if (heat == null) r.dockBtn.heat.remove();
+  else if (!r.dockBtn.heat.isConnected) r.dock.insertBefore(r.dockBtn.heat, r.dockBtn.home);
+  r.dockBtn.heat.querySelector('.d-sub').textContent = heat?.text || '';
+  r.dockBtn.heat.classList.toggle('warm', !!heat?.on);
   const set = (btn, app, label, ico) => {
     if (btn.dataset.service === app) return;
     btn.dataset.service = app;

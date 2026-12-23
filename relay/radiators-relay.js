@@ -1091,7 +1091,8 @@ ${await boilerSection(env, origin, key)}
 <h2>Addresses</h2>
 <p>In your eWeLink developer app, the <b>Redirect URL</b> must be exactly:<br><code>${esc(origin)}/callback</code></p>
 <p>On the panel (⚙ → Radiators): relay address <code>${esc(origin)}</code> and your access key.</p>
-<p>For Claude (a custom connector), the address is:<br><code>${esc(origin)}/mcp/${esc(key)}</code><br><span class="muted">It contains your access key, so keep it as private as a password.</span></p>`);
+<p>For Claude (a custom connector), the address is:<br><code>${esc(origin)}/mcp/${esc(key)}</code><br><span class="muted">It contains your access key, so keep it as private as a password.</span></p>
+<p class="muted">Relay version ${VERSION}.</p>`);
   }
 
   /** The setup page's part about the boiler (the Nest). */

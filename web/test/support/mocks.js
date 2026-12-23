@@ -15,15 +15,57 @@ export const RAD_KEY = 'test-access-key-0123456789';
 
 /** eWeLink's records: a Zigbee bridge and five TRVZBs (firmware 1.4+ sends strings), as the relay sees them. */
 export function trvThings() {
-  const trv = (n, id, name, p, online = true) => ({ itemType: 1, index: n, itemData: { deviceid: id, name, online, extra: { uiid: 7017 }, params: { manTargetTemp: 200, autoTargetTemp: 190, ecoTargetTemp: 70, battery: 90, ...p } } });
+  const trv = (n, id, name, p, online = true) => ({ itemType: 1, index: n, itemData: { deviceid: id, name, online, extra: { uiid: 7017 }, params: { manTargetTemp: 200, autoTargetTemp: 190, ecoTargetTemp: 70, battery: 90, ...trvWeek([['00:00', 16], ['06:30', 19], ['21:00', 16]]), ...p } } });
   return [
     { itemType: 1, index: 0, itemData: { deviceid: '1000bridge', name: 'Zigbee Bridge Pro', online: true, extra: { uiid: 168 }, params: {} } },
-    trv(1, 'trv-living', 'Living room', { workMode: '2', curTargetTemp: 205, autoTargetTemp: 205, workState: '1', temperature: '192' }),
+    trv(1, 'trv-living', 'Living room', { workMode: '2', curTargetTemp: 205, autoTargetTemp: 205, workState: '1', temperature: '192', ...trvWeek([['00:00', 16], ['07:00', 20.5], ['22:00', 16]], [['00:00', 16], ['08:30', 20.5], ['23:00', 16]]) }),
     trv(2, 'trv-kitchen', 'Kitchen', { workMode: '0', curTargetTemp: 190, manTargetTemp: 190, workState: '0', temperature: '196' }),
     trv(3, 'trv-dining', 'Dining room', { workMode: '2', curTargetTemp: 190, workState: '1', temperature: '178', battery: 12 }),
     trv(4, 'trv-hall', 'Hallway', { workMode: '1', curTargetTemp: 70, workState: '0', temperature: '171' }),
     trv(5, 'trv-cloak', 'Cloakroom', { workMode: '2', curTargetTemp: 180, workState: '0', temperature: '169' }, false),
   ];
+}
+
+const TRV_DAYS = ['mon', 'tues', 'wed', 'thur', 'fri', 'sat', 'sun'];
+/** A day as the valve keeps it, from [['00:00', 16], ['06:30', 21], …]. */
+const trvDay = (...p) => Array.from({ length: 6 }, (_, i) => p[Math.min(i, p.length - 1)]).map(([t, c]) => { const [hh, mm] = t.split(':').map(Number); return (hh * 60 + mm).toString(16).padStart(4, '0') + Math.round(c * 10).toString(16).padStart(4, '0'); }).join('');
+export const trvWeek = (weekday, weekend = weekday) => Object.fromEntries(TRV_DAYS.map((d, i) => [d, trvDay(...(i < 5 ? weekday : weekend))]));
+
+/** A whole house: eight valves with their own weeks (screenshots, and tests of the Heating screen's layout). */
+export function houseThings() {
+  const trv = (n, name, week, p) => ({ itemType: 1, index: n, itemData: { deviceid: `h-${name.toLowerCase().split(' ')[0]}`, name: `${name} radiator`, online: true, extra: { uiid: 7017 }, params: { workMode: '2', manTargetTemp: 200, autoTargetTemp: 190, ecoTargetTemp: 70, workState: '0', battery: 100, ...week, ...p } } });
+  const flat = (c) => [['00:00', c]], day = (from, to, on, off) => [['00:00', off], [from, on], [to, off]];
+  return [
+    { itemType: 1, index: 0, itemData: { deviceid: '1000bridge', name: 'Zigbee Bridge Pro', online: true, extra: { uiid: 168 }, params: {} } },
+    trv(1, 'Hallway', trvWeek(day('06:00', '21:00', 19, 16)), { temperature: '193', curTargetTemp: 190 }),
+    trv(2, 'Kitchen', trvWeek(day('06:30', '21:00', 21, 16)), { temperature: '202', curTargetTemp: 210, workState: '1' }),
+    trv(3, 'Living room', trvWeek(day('07:30', '17:00', 20.5, 12), flat(12)), { temperature: '205', curTargetTemp: 205 }),
+    trv(4, 'Master bedroom', trvWeek(day('08:00', '18:00', 16, 18), flat(18)), { temperature: '176', curTargetTemp: 160 }),
+    trv(5, 'Nursery', trvWeek(flat(19)), { temperature: '183', curTargetTemp: 190, workState: '1' }),
+    trv(6, 'Spare bedroom', trvWeek(day('07:30', '17:00', 20.5, 16), flat(16)), { temperature: '198', curTargetTemp: 205, workState: '1' }),
+    trv(7, 'TV room', trvWeek(day('06:30', '21:00', 21, 16)), { temperature: '209', curTargetTemp: 210 }),
+    trv(8, 'Utility room', trvWeek(flat(16)), { temperature: '184', curTargetTemp: 160 }),
+  ];
+}
+
+/** The relay's heating log for those valves, as it answers /radiators/usage: made up, but steady from run to run. */
+export function heatUsage(things, now, back = 20) {
+  const ids = things.map((t) => t.itemData).filter((d) => d.extra.uiid === 7017);
+  const days = {};
+  for (let n = back; n >= 0; n--) {
+    const key = new Intl.DateTimeFormat('en-CA', { timeZone: 'Europe/London' }).format(new Date(now - n * 864e5));
+    const part = n ? 1 : (((now / 60e3) % 1440) + 60) / 1440;
+    const rooms = Object.fromEntries(ids.map((d, i) => [d.deviceid, Math.round((60 + ((i * 53 + n * 37) % 170)) * part * (/utility|cloak/i.test(d.name) ? 0.15 : 1))]));
+    days[key] = { boiler: Math.round(Math.max(...Object.values(rooms)) * 1.25), rooms };
+  }
+  const slot = 1800e3, start = Math.floor(now / slot) - 47;
+  const temps = {}, heat = {};
+  ids.forEach((d, i) => {
+    const c = Number(d.params.temperature);
+    temps[d.deviceid] = Array.from({ length: 48 }, (_, k) => { const left = 47 - k; return Math.round(c - 10 * Math.min(1, left / 7) * (1 + (i % 3) * 0.6) + 4 * Math.sin((k + i * 3) / 3) * Math.min(1, left / 4)); });
+    heat[d.deviceid] = Array.from({ length: 48 }, (_, k) => { const at = new Date((start + k) * slot).getUTCHours() + 1; return at >= 6 && at < 21 && (k * 7 + i * 11) % 5 < 3 && !/utility/i.test(d.name) ? 8 + ((k * 5 + i * 7) % 20) : 0; });
+  });
+  return { recording: true, today: Object.keys(days).at(-1), days, trace: { slotMinutes: 30, agoMs: now - Math.floor(now / slot) * slot, temps, heat } };
 }
 
 /** A realistic Agile day: cheap overnight, solar dip at lunch, 4–7pm peak. Pence inc VAT. */
@@ -165,7 +207,7 @@ export function fullSettings(now) {
  * Install fake network for a Playwright page. Returns a log of calls, and `fail` to make a
  * service return errors (e.g. fail.add('octopus')).
  */
-export async function installMocks(page, { now, dayStart, fail = new Set(), kiaReading, xss = false, homeMiniStopsAt, readingsUntil, brightUntil, glow = false, brightAccount = 'one', fuseUntil, fuseNoGas = false, fuseNoElec = false, boiler } = {}) {
+export async function installMocks(page, { now, dayStart, fail = new Set(), kiaReading, xss = false, homeMiniStopsAt, readingsUntil, brightUntil, glow = false, brightAccount = 'one', fuseUntil, fuseNoGas = false, fuseNoElec = false, boiler, house = false, oldRelay = false, heatLog } = {}) {
   const calls = [];
   const json = (route, body, status = 200) => route.fulfill({ status, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify(body) });
   const kiaPayload = await encryptReading(kiaReading || { battery: 78, range: 182, charging: false, plugged: false, updated: now - 2 * 3600e3 }, KIA_KEY);
@@ -547,11 +589,11 @@ export async function installMocks(page, { now, dayStart, fail = new Set(), kiaR
   // The radiators relay: the real worker (relay/radiators-relay.js), in front of a fake eWeLink. The page is
   // served from 127.0.0.1, so the mock says the request came from the panel's real address, and lets the test
   // page read the answer. `fail`: 'radiators' (eWeLink down), 'radiator-offline' (a change doesn't go through).
-  const ewelink = { things: trvThings() };
+  const ewelink = { things: house ? houseThings() : trvThings() };
   const fakeKv = new Map([['ewelink', JSON.stringify({ at: 'at-test', rt: 'rt-test', atExpires: Date.now() + 20 * 864e5, rtExpires: Date.now() + 50 * 864e5, region: 'eu', renewed: Date.now() })]]);
   // `boiler`: the boiler rule's last decision, as the relay keeps it (the rule itself is tested in the unit tests).
   if (boiler) fakeKv.set('boiler', JSON.stringify(boiler));
-  const relayEnv = { EWELINK_APP_ID: 'APPIDTEST', EWELINK_APP_SECRET: 'secret-test', ACCESS_KEY: RAD_KEY, ...(boiler ? { GOOGLE_CLIENT_ID: 'cid', GOOGLE_CLIENT_SECRET: 'gs', NEST_PROJECT_ID: 'proj' } : {}), TOKENS: { get: async (k, t) => (fakeKv.has(k) ? (t === 'json' ? JSON.parse(fakeKv.get(k)) : fakeKv.get(k)) : null), put: async (k, v) => { fakeKv.set(k, v); } } };
+  const relayEnv = { EWELINK_APP_ID: 'APPIDTEST', EWELINK_APP_SECRET: 'secret-test', ACCESS_KEY: RAD_KEY, ...(boiler ? { GOOGLE_CLIENT_ID: 'cid', GOOGLE_CLIENT_SECRET: 'gs', NEST_PROJECT_ID: 'proj' } : {}), TOKENS: { get: async (k, t) => (fakeKv.has(k) ? (t === 'json' ? JSON.parse(fakeKv.get(k)) : fakeKv.get(k)) : null), put: async (k, v) => { fakeKv.set(k, v); }, delete: async (k) => { fakeKv.delete(k); } } };
   const relay = makeRelay({
     gap: 0,
     fetch: async (url, opts = {}) => {
@@ -575,12 +617,15 @@ export async function installMocks(page, { now, dayStart, fail = new Set(), kiaR
     const req = route.request();
     const h = req.headers();
     calls.push({ service: 'radiators', url: req.url(), method: req.method(), headers: h, body: req.postData() ? JSON.parse(req.postData()) : undefined });
+    const cors = { 'access-control-allow-origin': '*', 'access-control-allow-headers': 'content-type, x-access-key', 'access-control-allow-methods': 'GET, POST, OPTIONS' };
+    // The heating log is made up around the test's own clock (the relay's, by its unit tests).
+    if (req.method() === 'GET' && req.url().endsWith('/radiators/usage')) return route.fulfill({ status: 200, contentType: 'application/json', headers: cors, body: JSON.stringify(heatLog === false ? { recording: false, days: {}, trace: null } : heatUsage(ewelink.things, now)) });
     const headers = { Origin: 'https://anginsemilir.github.io', ...(h['x-access-key'] ? { 'X-Access-Key': h['x-access-key'] } : {}), ...(h['content-type'] ? { 'Content-Type': h['content-type'] } : {}) };
     const res = await relay.fetch(new Request(req.url(), { method: req.method(), headers, body: req.method() === 'POST' ? req.postData() : undefined }), relayEnv);
-    return route.fulfill({
-      status: res.status, body: res.status === 204 ? '' : await res.text(),
-      headers: { 'content-type': res.headers.get('content-type') || 'text/plain', 'access-control-allow-origin': '*', 'access-control-allow-headers': 'content-type, x-access-key', 'access-control-allow-methods': 'GET, POST, OPTIONS' },
-    });
+    let body = res.status === 204 ? '' : await res.text();
+    // An older relay: no version, weeks or boosts in its answers.
+    if (oldRelay && body.startsWith('{')) { const j = JSON.parse(body); delete j.version; for (const r of j.radiators || []) { delete r.week; delete r.boost; } body = JSON.stringify(j); }
+    return route.fulfill({ status: res.status, body, headers: { 'content-type': res.headers.get('content-type') || 'text/plain', ...cors } });
   });
 
   // Google's sign-in page: pretend the user approved and bounce back with a code.

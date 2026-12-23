@@ -2,7 +2,7 @@
 // The Heating screen's working-out: schedules, words, edits and cost estimates.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { planAt, targetOf, stateOf, boostTo, moveStart, setTemp, splitPeriod, removePeriod, tidyDay, changedDays, costs, gasByDay, datesFor, whenWords, leftText, roomName, heatPct, money, hours, DAYS, NO_VALVE } from '../../js/heating.js';
+import { planToday, traceToday, usualScope, scopesFor, planAt, targetOf, stateOf, boostTo, moveStart, setTemp, splitPeriod, removePeriod, tidyDay, changedDays, costs, gasByDay, datesFor, whenWords, leftText, roomName, heatPct, money, hours, DAYS, NO_VALVE } from '../../js/heating.js';
 import { cleanList, cleanUsage, atLeast } from '../../js/radiators.js';
 import { loadSettings } from '../../js/config.js';
 
@@ -38,6 +38,7 @@ test('a room\'s state in words, and the target it is really after', () => {
   const boosted = room({ mode: 'manual', heating: true, boost: { c: 22, until: WED + 42 * 60e3, back: 'schedule' } });
   assert.deepEqual(stateOf(boosted, WED), { key: 'boost', text: 'Boost to 22°, 42 min left' });
   assert.deepEqual(stateOf(room({ boost: { c: 14, until: WED + 3 * 864e5, back: 'schedule' } }), WED), { key: 'boost', text: 'At 14° for 3 days' });
+  assert.equal(stateOf(room({ heating: true, boost: { c: 14, until: WED + 3600e3, back: 'schedule' } }), WED).text, 'At 14° for 1 h', 'a valve that hasn\'t shut yet isn\'t boosting');
   assert.equal(roomName('Kitchen radiator '), 'Kitchen');
   assert.equal(roomName('Radiator'), 'Radiator');
   assert.deepEqual([10, 12, 17, 22, 30].map(heatPct), [0, 0, 50, 100, 100]);
@@ -132,4 +133,30 @@ test('radiator sizes are kept in the settings', () => {
   const s = loadSettings(store);
   assert.deepEqual(s.heating.sizes, { 'trv-1': 'l' });
   assert.deepEqual([s.heating.noValve, s.heating.baseKwh], ['', 6]);
+});
+
+test('today as drawn: the past as planned, then whatever overrules it from now on', () => {
+  const kinds = (r) => planToday(r, WED).map((x) => [x.from, x.to, x.c, x.kind + (x.past ? ' past' : '')]);
+  assert.deepEqual(kinds(room()), [[0, 390, 16, 'plan past'], [390, 1020, 21, 'plan past'], [1020, 1260, 21, 'plan'], [1260, 1440, 16, 'plan']]);
+  assert.deepEqual(kinds(room({ mode: 'manual', boost: { c: 23, until: WED + 60 * 60e3, back: 'schedule' } })).slice(2), [[1020, 1080, 23, 'boost'], [1080, 1260, 21, 'plan'], [1260, 1440, 16, 'plan']]);
+  assert.deepEqual(kinds(room({ mode: 'manual', boost: { c: 14, until: WED + 9 * 864e5, back: 'schedule' } })).slice(2), [[1020, 1440, 14, 'boost']]);
+  assert.deepEqual(kinds(room({ mode: 'manual', targetC: 19 })).at(-1), [1020, 1440, 19, 'hold']);
+  assert.deepEqual(kinds(room({ mode: 'off', week: null })), [[1020, 1440, null, 'off']]);
+  assert.deepEqual(kinds(room({ week: null })), []);
+});
+
+test('the day\'s measured half hours: only today\'s, each at the end of its half hour, with gaps kept', () => {
+  const trace = { start: at('2026-12-22T23:30:00Z'), step: 1800e3, temps: { k: [170, 171, null, 180].map((x) => x && x / 10) }, heat: { k: [30, 0, 0, 12] } };
+  assert.deepEqual(traceToday(trace, 'k', at('2026-12-23T01:10:00Z')), { temps: [{ min: 30, c: 17.1 }, null, { min: 70, c: 18 }], heat: [{ min: 60, on: 12 }] });
+  assert.deepEqual(traceToday(null, 'k', WED), { temps: [], heat: [] });
+  assert.deepEqual(traceToday(trace, 'other', WED), { temps: [], heat: [] });
+});
+
+test('which days an edit is for: the widest set that already had the same day', () => {
+  const flat = day([0, 16]);
+  assert.equal(usualScope(week(), 'wed'), 'all');
+  assert.equal(usualScope(week({ sat: flat, sun: flat }), 'wed'), 'half');
+  assert.equal(usualScope(week({ sat: flat, sun: flat }), 'sun'), 'half');
+  assert.equal(usualScope(week({ wed: flat }), 'wed'), 'day');
+  assert.deepEqual(scopesFor('sun').map((s) => s.label), ['Just Sun', 'Sat and Sun', 'Every day']);
 });
