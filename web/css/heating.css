@@ -264,4 +264,7 @@
   .sz-row .hs-seg { padding: 0 0.7em; }
   .co-rooms { grid-auto-rows: 3em; }
   .co-cols { height: 14em; }
+  .sh-card { grid-template-columns: minmax(0, 1fr); padding: 1.5em 1em; }
+  .sh-temp { gap: 0.6em; }
+  .sh-temp b { min-width: 2.7em; font-size: 3.4em; }
 }
