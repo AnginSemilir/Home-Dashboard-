@@ -54,6 +54,14 @@ export const DEFAULTS = Object.freeze({
     relay: '',          // https://radiators-relay.<you>.workers.dev
     key: '',            // the ACCESS_KEY set on the relay
   },
+  // The Heating screen's cost estimates (heating.js). Real gas use comes from Fuse when the panel has it.
+  heating: {
+    sizes: {},          // radiator id → s | m | l | xl (medium unless you say)
+    noValve: 's',       // a radiator with no valve (a bathroom towel rail): its size, or '' for none
+    baseKwh: 6,         // gas a day that isn't heating: hot water and cooking (a summer day's use)
+    gasP: 8.5,          // p/kWh for gas, when the panel can't read it from Fuse
+    boostMin: '60',     // how long a boost lasts unless you pick another
+  },
   spotify: { clientId: '' }, // Spotify controls (optional; needs Premium). The sign-in itself is kept apart: see spotify.js
   panel: {
     cameraName: 'Front door',
@@ -79,6 +87,7 @@ const clone = (o) => JSON.parse(JSON.stringify(o));
 
 function merge(base, over) {
   const out = clone(base);
+  if (!Object.keys(base).length) return clone(over || {}); // a list by name (radiator sizes): any names
   for (const [k, v] of Object.entries(over || {})) {
     if (v && typeof v === 'object' && !Array.isArray(v) && out[k] && typeof out[k] === 'object' && !Array.isArray(out[k])) {
       out[k] = merge(out[k], v);
