@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The radiators relay: a Cloudflare Worker between your Sonoff TRVZB radiator valves (in the eWeLink app)
 // and the two things that use them:
-//   • the panel's Radiators pop-up: GET/POST /radiators, only from the panel's page and only with your access key;
+//   • the panel's Heating screen: /radiators, only from the panel's page and only with your access key;
 //   • Claude, as a custom connector: /mcp/<access key>, with tools to list the radiators, set a temperature or a
-//     mode, and read or change the valves' weekly schedules.
+//     mode, boost a room for a while, and read or change the valves' weekly schedules.
 // It signs in to eWeLink through your own free developer app (OAuth), keeps that sign-in in a KV namespace and
 // renews it by itself. Optionally it also signs in to your Nest (Google's Smart Device Management API) and lets the
 // radiators run the boiler: every 2 minutes, while any radiator is heating it turns the Nest up so the boiler fires,
-// and once none is, back down. It stores nothing but the two sign-ins and that rule's last decision.
+// and once none is, back down. A boost (a temperature for a while) is ended by the same trigger, so it ends even if
+// the panel is off. It stores the two sign-ins, that rule's last decision, the boosts under way, and how long each
+// room heated each day for the last two months (what the panel's costs are worked out from).
 // Setup: docs/radiators.md. Tests: web/test/unit/radiators-relay.test.js.
 //
 // To deploy: Cloudflare dashboard → Workers & Pages → Create → Create Worker → Edit code, paste this whole file, Deploy.
@@ -16,13 +18,14 @@
 //     EWELINK_APP_ID, EWELINK_APP_SECRET   your app's APPID and APP SECRET from dev.ewelink.cc
 //     ACCESS_KEY                           a long random password you make up (the panel and Claude's address use it)
 //   Bindings → KV namespace, variable name TOKENS (where the sign-ins are kept)
-//   Settings → Trigger events → Cron: */2 * * * *  (every 2 minutes: runs the boiler rule, and renews the
-//     eWeLink sign-in even if nothing uses it for weeks. Without the boiler rule, once a day is enough: 17 4 * * *)
+//   Settings → Trigger events → Cron: */2 * * * *  (every 2 minutes: runs the boiler rule, ends boosts, and
+//     renews the eWeLink sign-in even if nothing uses it for weeks)
 // To let the radiators run the boiler through your Nest, also these Secrets (docs/radiators.md, "The boiler"):
 //     GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET   the panel's Google OAuth client (docs/google.md)
 //     NEST_PROJECT_ID                          the panel's Device Access project ID
 //   and, if you like, these Text variables: BOILER_ON_C (default 25), BOILER_OFF_C (16), BOILER_FALLBACK_C (18),
-//     BOILER_CALLERS (radiator names, with commas, allowed to start the boiler; default: all of them).
+//     BOILER_CALLERS (radiator names, with commas, allowed to start the boiler; default: all of them), and
+//     HOME_TZ (your time zone, for the daily figures; default Europe/London).
 
 const PANEL = 'https://anginsemilir.github.io'; // the only page allowed to use /radiators
 const OAUTH_PAGE = 'https://c2ccdn.coolkit.cc/oauth/index.html';
@@ -38,9 +41,13 @@ const LIST_FRESH = 30e3; // reuse eWeLink's answer for 30 s: the free app allows
 const GAP = 600; // ms between calls when changing several radiators (eWeLink asks for 500 ms or more)
 const STATE_LIFE = 15 * 60e3; // how long a Connect eWeLink link stays valid
 export const MIN_C = 4, MAX_C = 35;
-const VERSION = '1.3.1';
+const VERSION = '1.4.0';
 const TIMEOUT = 15e3; // give up on eWeLink or Google after this long, rather than hang
 const HEARTBEAT = 10 * 60e3; // save that the boiler rule ran at least this often (144 KV writes a day, of 1,000)
+const BOOST_MIN = 5, BOOST_MAX = 14 * 24 * 60; // minutes a boost can last (two weeks: also "away")
+const HALF_HOUR = 30 * 60e3;
+const TRACE = 48; // half hours of temperatures and heating kept for the panel's charts: a day
+const LOG_DAYS = 62; // days of heating minutes kept: this month and last
 const STALE = 30 * 60e3; // …so that if it hasn't for this long, the timer has stopped, and the panel says so
 
 // The boiler, through the Nest.
@@ -96,6 +103,65 @@ export function decide(list, st, cfg, now = Date.now()) {
   if (held) calling = s.calling;
   const changed = calling !== s.calling || s.fallback;
   return { state: { ...s, calling, demand, held: !!held, since: changed ? now : s.since, failSince: 0, fallback: false }, target: calling ? cfg.onC : cfg.offC };
+}
+
+// ---------- How long each room heats ----------
+const dayFmt = new Map();
+/** The local calendar date of an instant, e.g. "2026-12-23". */
+export function localDay(ms, tz = 'Europe/London') {
+  if (!dayFmt.has(tz)) dayFmt.set(tz, new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }));
+  return dayFmt.get(tz).format(new Date(ms));
+}
+
+/**
+ * Bring the heating log up to `now`. `log`: { at, on: ids heating since then (valve open and boiler running), boiler,
+ * days: { date: { boiler: minutes, rooms: { id: minutes } } }, trace: { slot, t: { id: [°C × 10] }, h: { id: [minutes] } } }.
+ * It is saved whenever a room starts or stops (and every 10 minutes), so what was heating since `at` is known exactly
+ * without a write every run. A gap longer than two missed saves (the trigger stopped) isn't counted as heating.
+ */
+export function keepLog(log, list, calling, now = Date.now(), tz = 'Europe/London') {
+  const slotOf = (ms) => Math.floor(ms / HALF_HOUR);
+  const old = log && typeof log === 'object' && log.at ? log : { at: now, on: [], boiler: false, days: {}, trace: null };
+  const days = Object.fromEntries(Object.entries(old.days || {}).map(([k, d]) => [k, { boiler: d.boiler, rooms: { ...d.rooms } }]));
+  // The chart's half hours: move along to this one, blank where nothing was recorded.
+  const slot = slotOf(now), last = old.trace?.slot ?? slot;
+  const shift = Math.max(0, slot - last);
+  const along = (row, blank) => {
+    const a = Array.from({ length: TRACE }, (_, i) => row?.[i] ?? blank);
+    return shift >= TRACE ? Array(TRACE).fill(blank) : [...a.slice(shift), ...Array(shift).fill(blank)];
+  };
+  const t = {}, h = {};
+  for (const id of Object.keys(old.trace?.t || {})) t[id] = along(old.trace.t[id], null);
+  for (const id of Object.keys(old.trace?.h || {})) h[id] = along(old.trace.h[id], 0);
+  // What was heating since the last save, shared out over the half hours and days it covers.
+  if (now > old.at && now - old.at <= 2.2 * HEARTBEAT && (old.boiler || old.on.length)) {
+    for (let from = old.at; from < now;) {
+      const to = Math.min(now, (slotOf(from) + 1) * HALF_HOUR);
+      const min = (to - from) / 60e3, key = localDay(from, tz), i = TRACE - 1 - (slot - slotOf(from));
+      const d = (days[key] ??= { boiler: 0, rooms: {} });
+      if (old.boiler) d.boiler += min;
+      for (const id of old.on) {
+        d.rooms[id] = (d.rooms[id] || 0) + min;
+        if (i >= 0) (h[id] ??= Array(TRACE).fill(0))[i] += min;
+      }
+      from = to;
+    }
+  }
+  const tidy = (x) => Math.round(x * 10) / 10;
+  for (const d of Object.values(days)) { d.boiler = tidy(d.boiler); for (const id of Object.keys(d.rooms)) d.rooms[id] = tidy(d.rooms[id]); }
+  for (const row of Object.values(h)) row.forEach((x, i) => { row[i] = tidy(x); });
+  for (const r of list || []) {
+    if (r.tempC == null || !r.online) continue;
+    (t[r.id] ??= Array(TRACE).fill(null))[TRACE - 1] = Math.round(r.tempC * 10);
+  }
+  days[localDay(now, tz)] ??= { boiler: 0, rooms: {} };
+  const keep = Object.keys(days).sort().slice(-LOG_DAYS);
+  return {
+    at: now, boiler: !!calling,
+    on: list ? (calling ? list.filter((r) => r.online && r.heating).map((r) => r.id).sort() : []) : (calling ? old.on : []),
+    days: Object.fromEntries(keep.map((k) => [k, days[k]])),
+    trace: { slot, t, h },
+  };
 }
 
 /** The rule's state in a sentence (the setup page, the panel and Claude all show it). */
@@ -231,6 +297,23 @@ export function dayCode(periods, slots = 6) {
   return list.map((p) => [p.at, Math.round(p.c * 10)].map((n) => n.toString(16).padStart(4, '0')).join('')).join('');
 }
 
+/** A whole or part week from the panel, { mon: [{ at: minutes, c }], … } → the same days as hex strings. */
+export function weekCodes(week, slots = 6) {
+  if (!week || typeof week !== 'object' || Array.isArray(week)) throw new Problem(400, 'Give the days to change, each with its periods.');
+  const days = Object.keys(week);
+  if (!days.length) throw new Problem(400, 'Give at least one day to change.');
+  const out = {};
+  for (const d of days) {
+    if (!DAYS.includes(d)) throw new Problem(400, `"${d}" isn't a day.`);
+    if (!Array.isArray(week[d])) throw new Problem(400, 'Give the day\'s periods, each with a start time and a temperature.');
+    out[d] = dayCode(week[d].map((p) => {
+      if (!Number.isInteger(p?.at) || p.at < 0 || p.at > 1439) throw new Problem(400, 'Each period starts at a minute from 0 to 1439.');
+      return { start: hhmm(p.at), temperature: p.c };
+    }), slots);
+  }
+  return out;
+}
+
 /** Which days: "all", "weekdays", "weekend", or a list of day names. */
 function daysFor(days) {
   const wanted = (Array.isArray(days) ? days : [days]).map((d) => String(d ?? '').trim().toLowerCase());
@@ -259,11 +342,20 @@ const isRadiator = (t) => (t.itemType === 1 || t.itemType === 2) && t.itemData
 
 const fmt = (c) => (c == null ? '?' : Number.isInteger(c) ? String(c) : c.toFixed(1));
 
+/** How long a boost has left: "40 minutes", "2 hours", "3 days". */
+export function leftWords(ms) {
+  const m = Math.max(1, Math.round(ms / 60e3));
+  if (m < 100) return `${m} minute${m === 1 ? '' : 's'}`;
+  const hrs = Math.round(m / 60);
+  return hrs < 48 ? `${hrs} hours` : `${Math.round(hrs / 24)} days`;
+}
+
 /** One line about a radiator, for Claude. */
 export function describe(r) {
   const parts = [r.tempC != null ? `${fmt(r.tempC)}°C now` : 'room temperature not known'];
   if (r.mode === 'off') parts.push(`off (only keeps the room above ${fmt(r.offC ?? r.targetC)}°C)`);
   else parts.push(`target ${fmt(r.targetC)}°C (${r.mode === 'schedule' ? 'following its schedule' : r.mode === 'manual' ? 'manual: not following its schedule' : 'mode not known'})`);
+  if (r.boost) parts.push(`for ${leftWords(r.boost.leftMs)} more, then ${r.boost.back === 'schedule' ? 'back on its schedule' : r.boost.back === 'off' ? 'off again' : 'back to what it was'}`);
   parts.push(r.heating ? 'valve open, heating' : 'not heating');
   if (r.battery != null) parts.push(`battery ${r.battery}%`);
   if (!r.online) parts.push('OFFLINE in eWeLink');
@@ -272,6 +364,11 @@ export function describe(r) {
 
 /** Which radiators `who` means: an exact name or ID, a unique part of a name, or "all". */
 export function pick(list, who) {
+  if (Array.isArray(who)) { // the panel names several by ID
+    if (!who.length) throw new Problem(400, 'Say which radiator (its name, or "all").');
+    const all = who.flatMap((w) => pick(list, w));
+    return list.filter((r) => all.includes(r));
+  }
   const q = String(who ?? '').trim().toLowerCase();
   if (!q) throw new Problem(400, 'Say which radiator (its name, or "all").');
   if (!list.length) throw new Problem(404, 'eWeLink didn\'t list any radiator valves.');
@@ -351,6 +448,21 @@ export const TOOLS = [
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
   {
+    name: 'boost_radiator',
+    title: 'Change a radiator for a while',
+    description: 'Hold one radiator, or all of them, at a temperature for a while, then put it back to what it was doing (usually its schedule) by itself. Use it for "warm the living room for an hour" or "turn everything down until tomorrow". minutes 0 ends a boost now.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        radiator: RADIATOR_ARG,
+        temperature: { type: 'number', minimum: MIN_C, maximum: MAX_C, description: 'Target in °C, in steps of 0.5. Not needed to end a boost.' },
+        minutes: { type: 'integer', minimum: 0, maximum: BOOST_MAX, description: 'How long, in minutes (5 or more). 0 ends a boost now.' },
+      },
+      required: ['radiator', 'minutes'], additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+  },
+  {
     name: 'get_radiator_schedule',
     title: 'Read a radiator\'s schedule',
     description: 'Read the weekly schedule kept on one radiator valve, or on all of them: for each day, the times when the target temperature changes. Read it before changing it.',
@@ -379,6 +491,7 @@ export const TOOLS = [
 ];
 const INSTRUCTIONS = 'These tools control the Sonoff TRVZB radiator valves in the user\'s home, through their eWeLink account. Temperatures are °C. '
   + 'Call list_radiators first to see the radiators\' names. Setting a temperature switches that radiator to manual mode until it is set back to "schedule". '
+  + 'To change a radiator for a while, use boost_radiator: it goes back by itself. '
   + 'To change what a radiator does at certain times, change its schedule (get_radiator_schedule, then set_radiator_schedule) rather than its temperature. '
   + 'A radiator only gets warm while the boiler is heating. If the boiler rule is on (list_radiators says), the boiler fires by itself '
   + 'whenever any radiator is heating, through the Nest thermostat: don\'t change the Nest\'s temperature, change the radiators.';
@@ -515,7 +628,7 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
           return x && MODE_CODE[x.mode] === params.workMode && (params.manTargetTemp == null || Math.round(x.manualC * 10) === params.manTargetTemp);
         });
         if (!took) {
-          failed.push({ name: r.name, error: e.message });
+          failed.push({ id: r.id, name: r.name, error: e.message });
           continue;
         }
       }
@@ -523,7 +636,103 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
       done.push(r.name);
     }
     for (const r of changed) applyChange(now(r) || r, params);
-    return { done, failed, c, mode: wanted.temperature != null && wanted.temperature !== '' ? 'manual' : wanted.mode };
+    return { done, failed, ids: changed.map((r) => r.id), c, mode: wanted.temperature != null && wanted.temperature !== '' ? 'manual' : wanted.mode };
+  }
+
+  // --- Boosts: a temperature for a while. The trigger ends them, so they end even if the panel is off. ---
+  // Each room's is its own KV key, boost:<id> = { from, until, c, back: { mode, manualC } }, so two changes at once can't
+  // lose one. It's written before the valve is changed: if anything fails in between, the boost is found not to match
+  // the valve later and is dropped without touching it. KV can take a minute to show a change everywhere, so this
+  // worker's own latest changes are remembered too.
+  const boostMem = new Map(); // id → { at, b: the boost, or null once ended }
+  const loadBoosts = async (env, list, now = Date.now()) => Object.fromEntries((await Promise.all(list.map(async ({ id }) => {
+    const m = boostMem.get(id);
+    return [id, m && now - m.at < 90e3 ? m.b : await env.TOKENS.get(`boost:${id}`, 'json')];
+  }))).filter(([, b]) => b));
+  const saveBoost = async (env, id, b) => {
+    // Forgotten by itself eight days after it was due to end, for a valve that never comes back.
+    if (b) await env.TOKENS.put(`boost:${id}`, JSON.stringify(b), { expirationTtl: Math.round((b.until - Date.now() + 8 * DAY) / 1000) });
+    else await env.TOKENS.delete(`boost:${id}`);
+    boostMem.set(id, { at: Date.now(), b });
+  };
+
+  /**
+   * Is the valve still doing what the boost asked (rather than something set since, in the app or on the valve)?
+   * eWeLink can take a moment to show a change, so a boost that has only just started counts.
+   */
+  const boosted = (x, b, now = Date.now()) => (x.mode === 'manual' && x.manualC === b.c) || now - b.from < 3 * 60e3;
+
+  async function boost(env, who, { temperature, minutes }) {
+    const { c } = changeFor({ temperature: temperature ?? NaN });
+    const min = Number(minutes);
+    if (!Number.isFinite(min) || min < BOOST_MIN || min > BOOST_MAX) throw new Problem(400, `A boost lasts from ${BOOST_MIN} minutes to 14 days.`);
+    const targets = pick(await radiators(env, { fresh: true }), who);
+    const had = await loadBoosts(env, targets);
+    const from = Date.now(), until = from + Math.round(min * 60e3);
+    for (const x of targets) {
+      // A second boost keeps what the first would have gone back to.
+      const old = had[x.id] && boosted(x, had[x.id]) ? had[x.id].back : null;
+      await saveBoost(env, x.id, { from, until, c, back: old || { mode: MODE_CODE[x.mode] ? x.mode : 'schedule', manualC: x.manualC } });
+    }
+    const r = await change(env, targets.map((x) => x.id), { temperature: c });
+    // Those that didn't take it have nothing to go back from (or still have their old boost).
+    for (const f of r.failed) await saveBoost(env, f.id, had[f.id] || null);
+    return { ...r, minutes: min };
+  }
+
+  /** End boosts: those of `who`, or (from the trigger) those whose time is up. */
+  async function endBoosts(env, { who = null, now = Date.now() } = {}) {
+    let list = who ? pick(await radiators(env, { fresh: true }), who) : await radiators(env);
+    const all = await loadBoosts(env, list, now);
+    const due = list.filter((x) => all[x.id] && (who || all[x.id].until <= now)).map((x) => x.id);
+    const done = [], failed = [];
+    if (!due.length) return { done, failed };
+    if (!who) list = await radiators(env, { fresh: true });
+    for (const id of due) {
+      const x = list.find((y) => y.id === id), b = all[id];
+      if (x && boosted(x, b)) {
+        const wanted = b.back.mode === 'manual' && b.back.manualC != null ? { temperature: b.back.manualC } : { mode: b.back.mode === 'manual' ? 'schedule' : b.back.mode };
+        const r = await change(env, id, wanted);
+        // Not taken (offline, say): try again at the next run, for up to a week.
+        if (r.failed.length && now - b.until < 7 * DAY) { failed.push(...r.failed); continue; }
+        done.push(...r.done);
+      }
+      await saveBoost(env, id, null);
+    }
+    return { done, failed };
+  }
+
+  /** A temperature or a mode set by hand ends any boost there: that's what the room does now. */
+  async function set(env, who, wanted) {
+    const r = await change(env, who, wanted);
+    for (const id of Object.keys(await loadBoosts(env, r.ids.map((id) => ({ id }))))) await saveBoost(env, id, null);
+    return r;
+  }
+
+  /** The radiators with their boosts (for the panel and Claude). */
+  async function withBoosts(env, list, now = Date.now()) {
+    const all = await loadBoosts(env, list, now);
+    return list.map((x) => {
+      const b = all[x.id];
+      return b && b.until > now && boosted(x, b) ? { ...x, mode: 'manual', manualC: b.c, targetC: b.c, boost: { c: b.c, leftMs: b.until - now, back: b.back.mode } } : x;
+    });
+  }
+
+  /** Send one radiator a new week (all seven days, as eWeLink's own code does) and see that it was kept. */
+  async function putWeek(env, r, codesFor) {
+    const before = cached.weeks.get(r.id);
+    if (!DAYS.every((d) => parseDay(before[d]))) throw new Problem(502, 'eWeLink didn\'t send a schedule the relay understands, so it was left alone. Change it in the eWeLink app.');
+    const after = { ...before, ...codesFor(before.mon.length / 8) };
+    let error = null;
+    try {
+      await call(env, 'POST', '/v2/device/thing/status', { body: { type: 1, id: r.id, params: after } });
+    } catch (e) {
+      if (!unsure(e)) throw e;
+      error = e;
+    }
+    const kept = await shows(env, () => DAYS.every((d) => String(cached.weeks.get(r.id)?.[d]).toLowerCase() === after[d].toLowerCase()));
+    if (error && !kept) throw error;
+    return { before, after, kept };
   }
 
   /** Replace some days of one radiator's schedule, or several radiators'; read it back to be sure it was kept. */
@@ -531,25 +740,12 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
     const which = daysFor(days);
     dayCode(periods, 12); // refuse a bad request before touching anything
     const targets = pick(await radiators(env, { fresh: true }), who); // fresh: someone may just have changed it in the app
-    const weeks = cached.weeks;
     const lines = [];
     let ok = 0;
     for (const [i, r] of targets.entries()) {
       if (i) await sleep(gap);
-      const before = weeks.get(r.id);
       try {
-        if (!DAYS.every((d) => parseDay(before[d]))) throw new Problem(502, 'eWeLink didn\'t send a schedule the relay understands, so it was left alone. Change it in the eWeLink app.');
-        const after = { ...before };
-        for (const d of which) after[d] = dayCode(periods, before[d].length / 8);
-        let error = null;
-        try {
-          await call(env, 'POST', '/v2/device/thing/status', { body: { type: 1, id: r.id, params: after } }); // all seven days, as eWeLink's own code does
-        } catch (e) {
-          if (!unsure(e)) throw e;
-          error = e;
-        }
-        const kept = await shows(env, () => DAYS.every((d) => String(cached.weeks.get(r.id)?.[d]).toLowerCase() === after[d].toLowerCase()));
-        if (error && !kept) throw error;
+        const { before, after, kept } = await putWeek(env, r, (slots) => Object.fromEntries(which.map((d) => [d, dayCode(periods, slots)])));
         ok++;
         lines.push(`${r.name}: ${kept ? 'schedule changed, and eWeLink shows the new one.' : 'eWeLink took the change but doesn\'t show it yet. Read the schedule again in a minute to be sure.'}`,
           `  Before: ${weekWords(before)}`, `  Now: ${weekWords(after)}`,
@@ -671,10 +867,12 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
       try { state.problem = await setNest(env, target); } catch (e) { state.problem = `Couldn't reach the Nest: ${e.message}`; }
     }
     const now = Date.now();
-    if (boilerKey(state) !== boilerKey(before) || now - (before.ran || 0) >= HEARTBEAT) {
+    const log = keepLog(before.log, list, state.calling, now, env.HOME_TZ || undefined);
+    const heats = JSON.stringify(log.on) !== JSON.stringify(before.log?.on || []);
+    if (boilerKey(state) !== boilerKey(before) || heats || now - (before.ran || 0) >= HEARTBEAT) {
       // Turned off while this run was under way: leave it off.
       if (!(await loadBoiler(env)).enabled) return { ...state, enabled: false };
-      await env.TOKENS.put('boiler', JSON.stringify({ ...state, changed: now, ran: now }));
+      await env.TOKENS.put('boiler', JSON.stringify({ ...state, log, changed: now, ran: now }));
     }
     return state;
   }
@@ -683,6 +881,7 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
   async function setBoiler(env, on) {
     const cfg = boilerConfig(env);
     const b = { ...(await loadBoiler(env)), enabled: on, calling: false, since: 0, failSince: 0, fallback: false, held: false, demand: [], problem: '', ran: 0 };
+    if (b.log) b.log = { ...b.log, on: [], boiler: false, at: Date.now() };
     await env.TOKENS.put('boiler', JSON.stringify({ ...b, changed: Date.now() }));
     if (on) return boilerStep(env);
     try { b.problem = await setNest(env, cfg.fallbackC); } catch (e) { b.problem = `Couldn't reach the Nest: ${e.message}`; }
@@ -697,10 +896,22 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
     return { enabled: !!b.enabled, calling: !!b.calling, demand: b.demand || [], fallback: !!b.fallback, words: boilerWords(b, boilerConfig(env)) };
   }
 
+  /** How long each room has heated (for the panel's charts and costs). */
+  async function heatLog(env) {
+    const b = await loadBoiler(env);
+    const now = Date.now(), tz = env.HOME_TZ || 'Europe/London';
+    // Up to this moment: what was heating at the last save still is (a change would have been saved).
+    const log = b.log ? keepLog(b.log, null, b.enabled && b.calling, now, tz) : null;
+    return {
+      recording: !!b.enabled && !missingGoogle(env).length, today: localDay(now, tz), days: log?.days || {},
+      trace: log ? { slotMinutes: 30, agoMs: now - log.trace.slot * HALF_HOUR, temps: log.trace.t, heat: log.trace.h } : null,
+    };
+  }
+
   // --- MCP (Streamable HTTP, without sessions: every call stands alone) ---
   async function tool(env, name, args) {
     if (name === 'list_radiators') {
-      const list = await radiators(env);
+      const list = await withBoosts(env, await radiators(env));
       const boiler = await boilerStatus(env);
       if (!list.length) return 'eWeLink didn\'t list any radiator valves on this account. (A free eWeLink developer app may not be allowed to see them: the relay\'s setup page shows what eWeLink did list.)';
       return [...(boiler.enabled ? [boiler.words] : []), ...list.map(describe)].join('\n');
@@ -710,9 +921,18 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
       return targets.map((x) => `${x.name} (${x.mode === 'schedule' ? 'following it' : `not following it: ${x.mode}`}): ${weekWords(cached.weeks.get(x.id))}`).join('\n');
     }
     if (name === 'set_radiator_schedule') return changeSchedule(env, args.radiator, args.days, args.periods);
+    if (name === 'boost_radiator') {
+      const end = Number(args.minutes) === 0;
+      const r = end ? await endBoosts(env, { who: args.radiator }) : await boost(env, args.radiator, args);
+      const lines = [];
+      if (r.done.length) lines.push(end ? `Ended the boost: ${r.done.join(', ')}.` : `Set ${r.done.join(', ')} to ${fmt(r.c)}°C for ${leftWords(r.minutes * 60e3)}. It goes back to what it was doing by itself.`);
+      for (const f of r.failed) lines.push(`${f.name}: not changed. ${f.error}`);
+      if (!lines.length) lines.push('No boost to end there.');
+      return { text: lines.join('\n'), isError: !r.done.length && r.failed.length > 0 };
+    }
     if (name === 'set_radiator_temperature' || name === 'set_radiator_mode') {
       const wanted = name === 'set_radiator_temperature' ? { temperature: args.temperature } : { mode: args.mode };
-      const r = await change(env, args.radiator, wanted);
+      const r = await set(env, args.radiator, wanted);
       const what = r.c != null ? `to ${fmt(r.c)}°C (manual mode: it won't follow its schedule until it's set back to schedule)` : MODE_WORDS[r.mode];
       const lines = [];
       if (r.done.length) lines.push(`Set ${r.done.join(', ')} ${what}.`);
@@ -772,16 +992,36 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
     if (!same(req.headers.get('X-Access-Key'), env.ACCESS_KEY)) return json({ error: 'The relay refused the access key. Check it in Settings → Radiators.' }, 401, cors);
     try {
+      const url = new URL(req.url);
+      const answer = async (more = {}) => json({
+        version: VERSION, ...more, at: cached?.at ?? Date.now(), boiler: await boilerStatus(env),
+        radiators: (await withBoosts(env, cached?.list ?? [])).map((x) => {
+          const w = cached.weeks.get(x.id);
+          return { ...x, week: Object.fromEntries(DAYS.map((d) => [d, parseDay(w?.[d])])) };
+        }),
+      }, 200, cors);
+      if (req.method === 'GET' && /\/usage\/?$/.test(url.pathname)) return json(await heatLog(env), 200, cors);
       if (req.method === 'GET') {
-        const list = await radiators(env, { fresh: new URL(req.url).searchParams.has('fresh') });
-        return json({ radiators: list, at: cached?.at ?? Date.now(), boiler: await boilerStatus(env) }, 200, cors);
+        await radiators(env, { fresh: url.searchParams.has('fresh') });
+        return await answer();
       }
       if (req.method === 'POST') {
         let body;
         try { body = await req.json(); } catch { throw new Problem(400, 'The request wasn\'t JSON.'); }
-        const r = await change(env, body?.radiator, { temperature: body?.temperature, mode: body?.mode });
-        if (!r.done.length) throw new Problem(502, r.failed[0]?.error || 'Nothing was changed.');
-        return json({ done: r.done, failed: r.failed, radiators: cached?.list ?? [], at: cached?.at ?? Date.now(), boiler: await boilerStatus(env) }, 200, cors);
+        // One of: { week }, { boost: { temperature, minutes } }, { boost: null } (end it), { temperature } or { mode }.
+        if (body?.week) {
+          const [x, ...more] = pick(await radiators(env, { fresh: true }), body.radiator); // fresh: it may just have been changed in the app
+          if (more.length) throw new Problem(400, 'Change one radiator\'s schedule at a time.');
+          weekCodes(body.week, 12); // refuse a bad request before touching anything
+          const { kept } = await putWeek(env, x, (slots) => weekCodes(body.week, slots));
+          return await answer({ done: [x.name], failed: [], kept });
+        }
+        const ending = body && 'boost' in body && !body.boost;
+        const r = ending ? await endBoosts(env, { who: body.radiator })
+          : body?.boost ? await boost(env, body.radiator, body.boost)
+            : await set(env, body?.radiator, { temperature: body?.temperature, mode: body?.mode });
+        if (!r.done.length && (r.failed.length || !ending)) throw new Problem(502, r.failed[0]?.error || 'Nothing was changed.');
+        return await answer({ done: r.done, failed: r.failed });
       }
       return json({ error: 'Not allowed' }, 405, cors);
     } catch (e) {
@@ -945,7 +1185,7 @@ ${await boilerSection(env, origin, key)}
       const url = new URL(req.url);
       const origin = url.origin;
       const path = url.pathname.replace(/\/+$/, '') || '/';
-      if (path === '/radiators') {
+      if (path === '/radiators' || path === '/radiators/usage') {
         const from = req.headers.get('Origin');
         if (from && from !== PANEL) return new Response('Not allowed', { status: 403 });
         if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
@@ -988,7 +1228,7 @@ ${await boilerSection(env, origin, key)}
       return new Response('Not found', { status: 404 });
     },
 
-    /** The Cron Trigger: renew the eWeLink sign-in before it can run out, and run the boiler rule. */
+    /** The Cron Trigger: renew the eWeLink sign-in before it can run out, end boosts, and run the boiler rule. */
     async scheduled(event, env, ctx) {
       const job = (async () => {
         if (missing(env).length) return;
@@ -996,7 +1236,12 @@ ${await boilerSection(env, origin, key)}
           const t = await loadTokens(env);
           if (t?.at && t.atExpires - Date.now() < CRON_RENEW_BEFORE) await renew(env, t);
         } catch { /* the setup page and the panel say what's wrong; the boiler rule still runs */ }
-        if (!missingGoogle(env).length) await boilerStep(env);
+        try {
+          if (!missingGoogle(env).length) await boilerStep(env);
+        } finally {
+          // After the boiler rule, so both use the same reading of the valves (eWeLink's calls are counted).
+          try { await endBoosts(env); } catch { /* tried again at the next run */ }
+        }
       })();
       ctx?.waitUntil?.(job);
       return job;

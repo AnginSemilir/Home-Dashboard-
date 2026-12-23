@@ -4,7 +4,7 @@
 // what the panel and Claude (MCP) can read and change, what it refuses, and the boiler rule.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeRelay, sign, parseRadiator, pick, changeFor, describe, decide, boilerConfig, boilerWords, BOILER, parseDay, dayCode, weekWords, DAYS } from '../../../relay/radiators-relay.js';
+import { makeRelay, sign, parseRadiator, pick, changeFor, describe, decide, boilerConfig, boilerWords, BOILER, parseDay, dayCode, weekWords, DAYS, keepLog, localDay, weekCodes, leftWords } from '../../../relay/radiators-relay.js';
 
 const PANEL = 'https://anginsemilir.github.io';
 const RELAY = 'https://radiators-relay.example.workers.dev';
@@ -22,10 +22,11 @@ const things = () => [
     params: { workMode: '1', curTargetTemp: 70, manTargetTemp: 200, autoTargetTemp: 180, ecoTargetTemp: 70, workState: '0', temperature: '171' } } },
 ];
 
+const puts = []; // KV writes with options
 let kv, sent, answers, env, relay;
 const fakeKv = () => {
   const m = new Map();
-  return { m, async get(k, type) { const v = m.get(k); return v == null ? null : type === 'json' ? JSON.parse(v) : v; }, async put(k, v) { m.set(k, v); } };
+  return { m, async get(k, type) { const v = m.get(k); return v == null ? null : type === 'json' ? JSON.parse(v) : v; }, async put(k, v, o) { m.set(k, v); if (o) puts.push([k, o]); }, async delete(k) { m.delete(k); } };
 };
 const tokens = (over = {}) => ({ at: 'at-1', rt: 'rt-1', atExpires: Date.now() + 20 * DAY, rtExpires: Date.now() + 50 * DAY, region: 'eu', renewed: Date.now() - DAY, ...over });
 
@@ -326,7 +327,7 @@ test('Claude (MCP): only at the secret address; initialize, the tools, and notif
   assert.equal(await r.text(), '');
 
   const tools = (await (await mcp({ jsonrpc: '2.0', id: 3, method: 'tools/list' })).json()).result.tools;
-  assert.deepEqual(tools.map((t) => t.name), ['list_radiators', 'set_radiator_temperature', 'set_radiator_mode', 'get_radiator_schedule', 'set_radiator_schedule']);
+  assert.deepEqual(tools.map((t) => t.name), ['list_radiators', 'set_radiator_temperature', 'set_radiator_mode', 'boost_radiator', 'get_radiator_schedule', 'set_radiator_schedule']);
   for (const t of tools) assert.equal(t.inputSchema.type, 'object');
   assert.equal(tools[0].annotations.readOnlyHint, true);
   assert.deepEqual(tools[2].inputSchema.properties.mode.enum, ['schedule', 'manual', 'off']);
@@ -804,4 +805,198 @@ test('eWeLink says a radiator didn\'t take a change when it did: the relay looks
   res = await callTool('set_radiator_temperature', { radiator: 'kitchen', temperature: 21 });
   assert.match(res.content[0].text, /offline/);
   assert.equal(reads(), n);
+});
+
+// ---------- Boosts, the panel's schedules, and how long each room heats ----------
+const post = (body) => ask('/radiators', { method: 'POST', body: JSON.stringify(body) });
+
+const boostsKept = () => [...kv.m.keys()].filter((k) => k.startsWith('boost:'));
+/** An hour goes by: the boost is due, and the worker is a new one that only knows what KV says. */
+const timeUp = async (id) => {
+  const b = await kv.get(`boost:${id}`, 'json');
+  await kv.put(`boost:${id}`, JSON.stringify({ ...b, until: Date.now() - 1, from: Date.now() - 3600e3 }));
+  relay = makeRelay();
+};
+
+test('a boost: holds the room, says how long is left, and the trigger puts it back even with the panel off', async () => {
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  fakeValves();
+  let res = await post({ radiator: 'a4c138trv2', boost: { temperature: 22, minutes: 60 } });
+  assert.equal(res.status, 200);
+  let k = (await res.json()).radiators.find((x) => x.id === 'a4c138trv2');
+  assert.deepEqual([k.mode, k.targetC, k.boost.c, k.boost.back], ['manual', 22, 22, 'schedule']);
+  assert.ok(k.boost.leftMs > 59 * 60e3 && k.boost.leftMs <= 60 * 60e3);
+  assert.deepEqual(posted().at(-1), { type: 1, id: 'a4c138trv2', params: { workMode: '0', manTargetTemp: 220 } });
+  assert.match((await callTool('list_radiators', {})).content[0].text, /Kitchen radiator: .*for 60 minutes more, then back on its schedule/);
+
+  assert.ok(puts.at(-1)[1].expirationTtl > 8 * 86400, 'and tidies itself away if the valve never comes back');
+
+  // Not up yet: the trigger leaves it.
+  const n = posted().length;
+  await relay.scheduled({}, env);
+  assert.equal(posted().length, n);
+  // A longer one keeps what it goes back to.
+  res = await post({ radiator: 'a4c138trv2', boost: { temperature: 23, minutes: 120 } });
+  k = (await res.json()).radiators.find((x) => x.id === 'a4c138trv2');
+  assert.deepEqual([k.targetC, k.boost.back], [23, 'schedule']);
+
+  // Time's up.
+  await timeUp('a4c138trv2');
+  await relay.scheduled({}, env);
+  assert.deepEqual(posted().at(-1), { type: 1, id: 'a4c138trv2', params: { workMode: '2' } });
+  assert.deepEqual(boostsKept(), []);
+});
+
+test('a boost ends early when asked, goes back to manual or off if that is what the room was on, and never undoes a later change', async () => {
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  fakeValves();
+  // Living room is on manual at 20 in the fakes: it goes back to that.
+  const before = (await (await ask('/radiators')).json()).radiators.find((x) => x.id === 'a4c138trv1');
+  assert.equal(before.mode, 'manual');
+  await post({ radiator: 'a4c138trv1', boost: { temperature: 24, minutes: 30 } });
+  let res = await post({ radiator: 'a4c138trv1', boost: null }); // seconds later
+  assert.equal(res.status, 200);
+  assert.deepEqual(posted().at(-1).params, { workMode: '0', manTargetTemp: before.manualC * 10 });
+  assert.equal((await res.json()).radiators.find((x) => x.id === 'a4c138trv1').boost, undefined);
+  assert.equal((await post({ radiator: 'a4c138trv1', boost: null })).status, 200, 'nothing to end is fine');
+
+  // Set by hand (here, or in the app) while boosted: the boost is forgotten.
+  await post({ radiator: 'a4c138trv2', boost: { temperature: 22, minutes: 30 } });
+  await post({ radiator: 'a4c138trv2', temperature: 18 });
+  assert.deepEqual(boostsKept(), []);
+  await post({ radiator: 'a4c138trv2', boost: { temperature: 22, minutes: 30 } });
+  await timeUp('a4c138trv2');
+  answers['/v2/device/thing/status']({ body: JSON.stringify({ id: 'a4c138trv2', params: { workMode: '1' } }) }); // turned off in the app
+  const n = posted().length;
+  await relay.scheduled({}, env);
+  assert.equal(posted().length, n, 'left off');
+  assert.deepEqual(boostsKept(), []);
+});
+
+test('a boost that can\'t be ended yet is tried again; one that wasn\'t taken isn\'t kept; bad ones are refused', async () => {
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  fakeValves();
+  await post({ radiator: 'a4c138trv2', boost: { temperature: 22, minutes: 30 } });
+  await timeUp('a4c138trv2');
+  const take = answers['/v2/device/thing/status'];
+  answers['/v2/device/thing/status'] = () => ({ error: 30022, msg: 'offline', data: {} });
+  await relay.scheduled({}, env);
+  assert.deepEqual(boostsKept(), ['boost:a4c138trv2'], 'kept for the next run');
+  const res = await post({ radiator: 'a4c138trv1', boost: { temperature: 22, minutes: 30 } });
+  assert.equal(res.status, 502);
+  assert.deepEqual(boostsKept(), ['boost:a4c138trv2'], 'not kept for the one that failed');
+  answers['/v2/device/thing/status'] = take;
+  await relay.scheduled({}, env);
+  assert.deepEqual(boostsKept(), []);
+  for (const boost of [{ temperature: 22, minutes: 1 }, { temperature: 22 }, { temperature: 50, minutes: 60 }, { minutes: 60 }, { temperature: 20, minutes: 99999 }]) {
+    assert.equal((await post({ radiator: 'a4c138trv1', boost })).status, 400, JSON.stringify(boost));
+  }
+});
+
+test('Claude (MCP): boost_radiator, and ending it', async () => {
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  fakeValves();
+  let res = await callTool('boost_radiator', { radiator: 'kitchen', temperature: 21.5, minutes: 90 });
+  assert.equal(res.content[0].text, 'Set Kitchen radiator to 21.5°C for 90 minutes. It goes back to what it was doing by itself.');
+  res = await callTool('boost_radiator', { radiator: 'kitchen', minutes: 0 });
+  assert.equal(res.content[0].text, 'Ended the boost: Kitchen radiator.');
+  res = await callTool('boost_radiator', { radiator: 'kitchen', minutes: 0 });
+  assert.deepEqual([res.isError, res.content[0].text], [false, 'No boost to end there.']);
+  res = await callTool('boost_radiator', { radiator: 'kitchen', minutes: 60 });
+  assert.equal(res.isError, true);
+  // The panel can name several at once (every room but the nursery, say).
+  const j = await (await post({ radiator: ['a4c138trv1', 'a4c138trv2'], boost: { temperature: 21, minutes: 60 } })).json();
+  assert.deepEqual([j.done, j.radiators.filter((x) => x.boost).length], [['Kitchen radiator', 'Living room'], 2]);
+  assert.equal((await post({ radiator: [], temperature: 20 })).status, 400);
+  assert.equal((await post({ radiator: ['nope'], temperature: 20 })).status, 404);
+  assert.deepEqual([60e3, 99 * 60e3, 3 * 3600e3, 3 * DAY].map(leftWords), ['1 minute', '99 minutes', '3 hours', '3 days']);
+});
+
+test('the panel reads and changes a week: only the days given, checked first, with a version it can test for', async () => {
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  fakeValves();
+  let j = await (await ask('/radiators')).json();
+  assert.match(j.version, /^\d+\.\d+\.\d+$/);
+  const kitchen = (x) => x.radiators.find((y) => y.id === 'a4c138trv2');
+  assert.deepEqual(kitchen(j).week.sat, [{ at: 0, c: 16 }, { at: 420, c: 19 }, { at: 1380, c: 16 }]);
+  assert.equal(j.radiators.find((y) => y.name === 'Dining room').week.mon, null, 'one it can\'t read is null, not a guess');
+  const day = [{ at: 0, c: 16 }, { at: 390, c: 21 }, { at: 1260, c: 16 }];
+  const res = await post({ radiator: 'a4c138trv2', week: { sat: day, sun: day } });
+  assert.equal(res.status, 200);
+  j = await res.json();
+  assert.equal(j.kept, true);
+  assert.deepEqual(kitchen(j).week.sun, day);
+  assert.equal(posted().at(-1).params.mon, WEEKDAY);
+  const n = posted().length;
+  for (const week of [{}, [], { someday: day }, { mon: [{ at: 60, c: 20 }] }, { mon: 'x' }, { mon: [{ at: 0, c: 99 }] }, { mon: [{ at: 0, c: 16 }, { at: 1440, c: 20 }] }]) {
+    assert.equal((await post({ radiator: 'a4c138trv2', week })).status, 400, JSON.stringify(week));
+  }
+  assert.equal((await post({ radiator: 'all', week: { mon: day } })).status, 400);
+  assert.equal(posted().length, n);
+  assert.deepEqual(weekCodes({ mon: day }, 6), { mon: '000000a0018600d204ec00a004ec00a004ec00a004ec00a0' });
+});
+
+test('the heating log: minutes by room and day, across midnight, from what was on at the last save; gaps don\'t count', () => {
+  const at = Date.parse('2026-12-23T23:50:00Z');
+  const list = [{ id: 'k', online: true, heating: true, tempC: 18.4 }, { id: 'l', online: true, heating: false, tempC: 20 }, { id: 'x', online: false, heating: true, tempC: 9 }];
+  let log = keepLog(null, list, true, at);
+  assert.deepEqual([log.on, log.boiler, Object.keys(log.days)], [['k'], true, ['2026-12-23']]);
+  assert.equal(log.trace.t.k.at(-1), 184);
+  assert.equal(log.trace.t.x, undefined, 'an offline valve\'s old reading isn\'t a reading');
+  log = keepLog(log, list, true, at + 20 * 60e3); // 10 minutes each side of midnight
+  assert.deepEqual(log.days, { '2026-12-23': { boiler: 10, rooms: { k: 10 } }, '2026-12-24': { boiler: 10, rooms: { k: 10 } } });
+  assert.deepEqual(log.trace.h.k.slice(-2), [10, 10]);
+  assert.deepEqual(log.trace.t.l.slice(-2), [200, 200]);
+  // The boiler is off: an open valve isn't heating.
+  log = keepLog(log, list, false, at + 22 * 60e3);
+  assert.deepEqual([log.on, log.days['2026-12-24'].rooms.k], [[], 12]);
+  log = keepLog(log, list, true, at + 30 * 60e3);
+  assert.equal(log.days['2026-12-24'].rooms.k, 12);
+  // The trigger stopped for three hours: not three hours of heating, and the chart has a hole.
+  log = keepLog(log, list, true, at + 3.5 * 3600e3);
+  assert.equal(log.days['2026-12-24'].rooms.k, 12);
+  assert.ok(log.trace.t.k.slice(-6, -1).every((x) => x === null));
+  assert.equal(log.trace.t.k.length, 48);
+  assert.equal(localDay(Date.parse('2026-07-01T23:30:00Z')), '2026-07-02', 'by the clock at home');
+  // Two months are kept.
+  let long = keepLog(null, list, true, at);
+  for (let d = 1; d < 80; d++) long = keepLog(long, list, true, at + d * DAY);
+  assert.equal(Object.keys(long.days).length, 62);
+});
+
+test('the boiler rule keeps the log with its own state (one write), and the panel can read it', async () => {
+  googleEnv(); fakeNest({ heatC: 16 });
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  await kv.put('google', JSON.stringify({ rt: 'g-rt-1' }));
+  await kv.put('boiler', JSON.stringify({ enabled: true }));
+  await runTrigger();
+  const on = boilerState().log.on;
+  assert.ok(on.length >= 1);
+  // Six minutes later it still knows what has been on since.
+  const b = boilerState();
+  b.log.at -= 6 * 60e3;
+  await kv.put('boiler', JSON.stringify(b));
+  let u = await (await ask('/radiators/usage')).json();
+  assert.equal(u.recording, true);
+  const total = Object.values(u.days).reduce((t, d) => t + (d.rooms[on[0]] || 0), 0);
+  assert.ok(Math.abs(total - 6) < 0.3, String(total));
+  assert.equal(u.trace.temps[on[0]].length, 48);
+  assert.ok(u.trace.agoMs >= 0 && u.trace.agoMs < 1800e3);
+  assert.equal((await relay.fetch(new Request(`${RELAY}/radiators/usage`, { headers: { Origin: 'https://anginsemilir.github.io', 'X-Access-Key': 'wrong' } }), env)).status, 401);
+  // Turning the rule off keeps the history.
+  await relay.fetch(new Request(`${RELAY}/boiler`, { method: 'POST', body: new URLSearchParams({ key: KEY, on: '0' }) }), env);
+  u = await (await ask('/radiators/usage')).json();
+  assert.equal(u.recording, false);
+  assert.ok(Object.keys(u.days).length >= 1);
+});
+
+test('one reading of the valves per run of the trigger, boosts or not', async () => {
+  googleEnv(); fakeNest({ heatC: 16 });
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  await kv.put('google', JSON.stringify({ rt: 'g-rt-1' }));
+  await kv.put('boiler', JSON.stringify({ enabled: true }));
+  await kv.put('boost:a4c138trv2', JSON.stringify({ from: Date.now() - 600e3, until: Date.now() + 600e3, c: 22, back: { mode: 'schedule' } }));
+  sent.length = 0;
+  await relay.scheduled({}, env);
+  assert.equal(toEwelink().filter((c) => c.url.pathname === '/v2/device/thing').length, 1);
 });

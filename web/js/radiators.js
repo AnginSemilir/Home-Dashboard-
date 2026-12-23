@@ -11,10 +11,24 @@ export const MODE_LABEL = { schedule: 'Schedule', manual: 'Manual', off: 'Off' }
 /** A temperature the valves accept: half degrees, 4–35°C. */
 export const toStep = (c) => Math.min(MAX_C, Math.max(MIN_C, Math.round(c / STEP) * STEP));
 
+const DAYS = ['mon', 'tues', 'wed', 'thur', 'fri', 'sat', 'sun'];
+/** A valve's week, or null if any day isn't a proper schedule (then it is never edited here). */
+function cleanWeek(w) {
+  if (!w || typeof w !== 'object') return null;
+  const out = {};
+  for (const d of DAYS) {
+    const day = w[d];
+    if (!Array.isArray(day) || !day.length || day[0]?.at !== 0) return null;
+    if (!day.every((p, i) => Number.isInteger(p?.at) && p.at < 1440 && num(p.c) != null && (!i || p.at > day[i - 1].at))) return null;
+    out[d] = day.map((p) => ({ at: p.at, c: p.c }));
+  }
+  return out;
+}
+
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
 /** Keep only what the panel shows, as the right types (the relay's answer is checked, not trusted). */
-export function cleanList(list) {
+export function cleanList(list, now = Date.now()) {
   if (!Array.isArray(list)) throw new Error('The relay sent something that isn\'t a list of radiators');
   return list.filter((r) => r && typeof r.id === 'string' && r.id).map((r) => ({
     id: r.id,
@@ -26,6 +40,9 @@ export function cleanList(list) {
     mode: r.mode in MODE_LABEL ? r.mode : 'unknown',
     heating: r.heating === true,
     battery: num(r.battery),
+    week: cleanWeek(r.week),
+    // Time left, not an end time, so a tablet clock that's wrong doesn't matter.
+    boost: num(r.boost?.c) != null && num(r.boost.leftMs) > 0 ? { c: r.boost.c, until: now + r.boost.leftMs, back: r.boost.back in MODE_LABEL ? r.boost.back : 'schedule' } : null,
   }));
 }
 
@@ -52,23 +69,62 @@ export class Radiators {
     if (!this.s.radiators?.key) throw new Error('Type the access key you set on the relay');
   }
 
-  /** Every radiator, as the relay last heard from eWeLink (`fresh`: ask eWeLink now). */
-  async list({ fresh = false } = {}) {
+  async #ask(path, opts = {}, timeoutMs) {
     this.#check();
-    const body = await fetchJSON(`${this.base}/radiators${fresh ? '?fresh' : ''}`, { headers: { 'X-Access-Key': this.s.radiators.key } });
-    return { radiators: cleanList(body?.radiators), at: Date.now(), boiler: cleanBoiler(body?.boiler) }; // the tablet's clock, not the relay's
+    return fetchJSON(`${this.base}${path}`, { ...opts, headers: { 'X-Access-Key': this.s.radiators.key, ...(opts.body ? { 'Content-Type': 'application/json' } : {}) } }, timeoutMs);
   }
 
-  /** Change one radiator: `{ temperature }` (which also puts it on manual) or `{ mode }`. */
-  async set(id, change) {
-    this.#check();
-    const body = await fetchJSON(`${this.base}/radiators`, {
-      method: 'POST',
-      headers: { 'X-Access-Key': this.s.radiators.key, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ radiator: id, ...change }),
-    });
-    return { radiators: cleanList(body?.radiators), at: Date.now(), boiler: cleanBoiler(body?.boiler), done: Array.isArray(body?.done) ? body.done : [] };
+  #read(body) {
+    const version = typeof body?.version === 'string' ? body.version : '';
+    return { radiators: cleanList(body?.radiators), at: Date.now(), boiler: cleanBoiler(body?.boiler), version }; // the tablet's clock, not the relay's
   }
+
+  /** Every radiator, as the relay last heard from eWeLink (`fresh`: ask eWeLink now). */
+  async list({ fresh = false } = {}) {
+    return this.#read(await this.#ask(`/radiators${fresh ? '?fresh' : ''}`));
+  }
+
+  /**
+   * Change one radiator (or 'all'): `{ temperature }` (held until changed), `{ mode }`, `{ boost: { temperature, minutes } }`,
+   * `{ boost: null }` (end it) or `{ week }` (only the days in it). Several valves, or a week the relay checks was kept,
+   * can take a while: the valves run on batteries and wake now and then.
+   */
+  async set(id, change) {
+    const body = await this.#ask('/radiators', { method: 'POST', body: JSON.stringify({ radiator: id, ...change }) }, 60e3);
+    return { ...this.#read(body), done: Array.isArray(body?.done) ? body.done : [], failed: Array.isArray(body?.failed) ? body.failed : [], kept: body?.kept !== false };
+  }
+
+  /** How long each room has heated, by day, and the last day's temperatures by the half hour. */
+  async usage() { return cleanUsage(await this.#ask('/radiators/usage')); }
+}
+
+const DATE = /^\d{4}-\d{2}-\d{2}$/;
+const HALF_HOUR = 30 * 60e3;
+/** The relay's heating log: { recording, days: { date: { boiler, rooms } }, trace: { start, step, temps, heat } | null }. */
+export function cleanUsage(u, now = Date.now()) {
+  const days = {};
+  for (const [k, d] of Object.entries(u?.days || {})) {
+    if (!DATE.test(k)) continue;
+    days[k] = { boiler: num(d?.boiler) ?? 0, rooms: Object.fromEntries(Object.entries(d?.rooms || {}).filter(([, m]) => num(m) != null)) };
+  }
+  const rows = (o, blank) => Object.fromEntries(Object.entries(o || {}).filter(([, a]) => Array.isArray(a)).map(([id, a]) => [id, a.map((x) => num(x) ?? blank)]));
+  const t = u?.trace;
+  const temps = rows(t?.temps, null), heat = rows(t?.heat, 0);
+  const n = Object.values(temps)[0]?.length || 0;
+  return {
+    recording: u?.recording === true, days, at: now,
+    trace: n && num(t.agoMs) != null ? {
+      start: now - t.agoMs - (n - 1) * HALF_HOUR, step: HALF_HOUR,
+      temps: Object.fromEntries(Object.entries(temps).map(([id, a]) => [id, a.map((x) => (x == null ? null : x / 10))])), heat,
+    } : null,
+  };
+}
+
+/** Is a relay at least this version? (Older ones have no boosts, schedules or heating log.) */
+export function atLeast(version, want) {
+  const a = String(version || '0').split('.').map(Number), b = want.split('.').map(Number);
+  for (let i = 0; i < 3; i++) if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) > (b[i] || 0);
+  return true;
 }
 
 /** A new access key for the relay: 32 letters and digits (it goes in Claude's address, so nothing that needs escaping). */
