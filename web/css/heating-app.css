@@ -1,0 +1,28 @@
+/* The Heating screen on its own, on a phone (heating/index.html). The look is bold.css, and heating.css has the narrow
+   layout; this is only what's different without a panel round it. */
+
+:root { --fs: 16px; }
+body { overflow: hidden; overscroll-behavior: contain; }
+.heat-screen { padding: max(0.6em, env(safe-area-inset-top)) max(1em, env(safe-area-inset-right)) env(safe-area-inset-bottom) max(1em, env(safe-area-inset-left)); }
+.hs-body { padding-bottom: 1.4em; }
+.hs-head { padding-bottom: 0.55em; }
+.hr-list.no-cost .hr-row { grid-template-columns: minmax(0, 1fr) 6.2em; }
+.hr-list.no-cost .hr-cost { display: none; }
+.hr-foot { margin-top: 0.4em; row-gap: 0.9em; }
+.ha-link { min-height: 44px; padding: 0 0.4em; color: var(--muted); text-decoration: underline; text-underline-offset: 0.25em; }
+
+.ha-connect { position: fixed; inset: 0; display: grid; place-items: center; overflow-y: auto; padding: 1.5em; font-size: var(--fs); line-height: 1.45; }
+.ha-connect form { width: min(26em, 100%); display: grid; gap: 1.1em; }
+.ha-connect h1 { margin: 0; font-size: 1.75em; font-weight: 680; letter-spacing: -0.02em; line-height: 1.15; }
+.ha-connect p { margin: 0; color: var(--muted); }
+.ha-connect label { display: grid; gap: 0.4em; font-weight: 600; }
+.ha-connect input { width: 100%; min-height: 48px; padding: 0 0.9em; border: 1px solid var(--field-line); border-radius: 12px; background: var(--field); color: var(--text); font: inherit; font-weight: 400; }
+.ha-connect input:focus-visible { outline: 2px solid var(--text); outline-offset: 1px; }
+.ha-connect .ha-says { color: var(--text); }
+.ha-connect .ha-says:empty { display: none; }
+.ha-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6em; }
+.ha-connect .hs-btn { min-height: 48px; padding: 0 1.4em; }
+.ha-connect .hs-btn:disabled { opacity: 0.5; }
+
+/* Turned on its side, or a computer: the wide layout, at a size that fits. */
+@media (min-width: 801px) { :root { --fs: clamp(11px, 1.875vh, 16px); } .hr-list.no-cost .hr-axis, .hr-list.no-cost .hr-row { grid-template-columns: 17.6em minmax(0, 1fr) 6.2em; } .hr-list.no-cost .hr-axis > span:not(:last-child) { display: none; } }

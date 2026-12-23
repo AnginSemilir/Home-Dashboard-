@@ -732,3 +732,9 @@ svg { display: block; }
 .checklist .ok { color: var(--ok-ink); } .checklist .bad { color: var(--bad-ink); } .checklist .off { color: var(--faint); }
 .pick { display: grid; gap: 0.3em; }
 .pick label { grid-template-columns: auto 1fr; display: grid; align-items: center; gap: 0.6em; margin: 0.2em 0; color: var(--text); }
+
+/* Settings → Radiators → Use on a phone: the code to scan. */
+.phone-code:empty { display: none; }
+.phone-code { display: flex; align-items: center; gap: 1.2em; margin-top: 0.8em; }
+.phone-code svg { flex: none; width: 15em; height: 15em; border-radius: 10px; }
+@media (max-width: 640px) { .phone-code { flex-direction: column; align-items: flex-start; } }

@@ -1,0 +1,146 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// The Heating screen on its own, on a phone (heating/), in front of the real relay and a fake eWeLink.
+import { test, before, after } from 'node:test';
+import assert from 'node:assert/strict';
+import { startBrowser, openPanel, NOW, dayStartOf } from '../support/browser.js';
+import { installMocks, RAD_RELAY, RAD_KEY } from '../support/mocks.js';
+
+let env;
+before(async () => { env = await startBrowser(); });
+after(async () => { await env?.close(); });
+
+const LINK = `#relay=${RAD_RELAY.slice(8)}&key=${RAD_KEY}`;
+const PHONE = { width: 412, height: 891 };
+/** Open the app on a phone. `at`: what follows heating/ in the address; `saved`: already connected. */
+async function openPhone({ at = '', saved = false, viewport = PHONE, dark = true, clock = 'fixed', ...mocks } = {}) {
+  const ctx = await env.browser.newContext({ viewport, hasTouch: true, isMobile: true, colorScheme: dark ? 'dark' : 'light', timezoneId: 'Europe/London', locale: 'en-GB', serviceWorkers: 'block' });
+  const page = await ctx.newPage();
+  const problems = [];
+  page.on('console', (m) => { if (m.type() === 'error') problems.push(m.text()); });
+  page.on('pageerror', (e) => problems.push(e.message));
+  if (clock === 'install') await page.clock.install({ time: NOW }); else await page.clock.setFixedTime(NOW);
+  const calls = await installMocks(page, { now: NOW, dayStart: dayStartOf(NOW), house: true, ...mocks });
+  if (saved) await page.addInitScript((r) => { if (!sessionStorage.getItem('seeded')) { localStorage.setItem('wallpanel.settings.v1', JSON.stringify({ radiators: r })); sessionStorage.setItem('seeded', '1'); } }, { relay: RAD_RELAY, key: RAD_KEY });
+  await page.goto(`${env.url}heating/${at}`);
+  return { ctx, page, calls, problems };
+}
+const asked = (calls) => calls.filter((c) => c.service === 'radiators' && c.method === 'POST').map((c) => c.body);
+const toast = (page, text) => page.locator('.toast:not(.hidden)', { hasText: text }).waitFor();
+const boiler = () => ({ enabled: true, calling: true, since: Date.now() - 60e3, demand: ['Kitchen radiator'], fallback: false, ran: Date.now() });
+
+test('the panel shows a code for the phone, and the link in it opens the app connected, with the key out of the address', async () => {
+  const panel = await openPanel(env, { radiators: true });
+  await panel.page.evaluate(() => { location.hash = '#settings'; });
+  await panel.page.locator('[aria-label="Settings"]').first().click().catch(() => {});
+  await panel.page.getByRole('button', { name: 'Use on a phone' }).click();
+  await panel.page.locator('.phone-code svg').waitFor();
+  await panel.page.getByRole('button', { name: 'Use on a phone' }).click();
+  assert.equal(await panel.page.locator('.phone-code svg').count(), 0);
+  assert.deepEqual(panel.problems, []);
+  await panel.ctx.close();
+
+  const { ctx, page, problems, calls } = await openPhone({ at: LINK, boiler: boiler() });
+  await page.locator('.hr-row').first().waitFor();
+  assert.equal(await page.locator('.hr-row').count(), 8);
+  assert.equal(new URL(page.url()).hash, '');
+  await page.locator('.hs-boiler.on', { hasText: 'Boiler on for Kitchen' }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Costs' }).count(), 0, 'costs need the panel\'s gas readings');
+  assert.equal(await page.getByRole('button', { name: 'Back to the panel' }).count(), 0);
+  assert.ok(calls.every((c) => ['radiators', 'ewelink', 'nest', 'google'].includes(c.service)), 'only the relay is contacted');
+  // It opens straight there next time, showing the last answer at once.
+  await page.reload();
+  await page.locator('.hr-row').first().waitFor();
+  assert.deepEqual(problems, []);
+  await ctx.close();
+});
+
+test('boost, turn the dial and change a schedule; the phone\'s Back button goes to the rooms, not out of the app', async () => {
+  const { ctx, page, calls, problems } = await openPhone({ saved: true });
+  await page.getByRole('button', { name: /^Boost Kitchen to 23° for 1 hour/ }).tap();
+  await toast(page, 'Kitchen: 23° for 1 hour');
+  assert.deepEqual(asked(calls), [{ radiator: 'h-kitchen', boost: { temperature: 23, minutes: 60 } }]);
+
+  await page.locator('.hr-row[data-id="h-hallway"] .hr-id').tap();
+  await page.locator('h1', { hasText: 'Hallway' }).waitFor();
+  await page.getByRole('button', { name: 'Hallway warmer' }).tap();
+  await page.goBack(); // Android's Back: the change made is still sent
+  await page.locator('h1', { hasText: 'Heating' }).waitFor();
+  await toast(page, 'Hallway: 19.5°');
+  assert.equal(asked(calls).at(-1).boost.temperature, 19.5);
+
+  await page.locator('.hr-row[data-id="h-spare"] .hr-id').tap();
+  await page.getByRole('button', { name: 'Temperature down' }).tap();
+  await page.getByRole('button', { name: 'Save schedule' }).tap();
+  await toast(page, 'Spare bedroom: new schedule saved for Monday to Friday');
+  await page.getByRole('button', { name: 'Back to all rooms' }).tap(); // the app's own Back uses up the same step
+  await page.locator('h1', { hasText: 'Heating' }).waitFor();
+  await page.waitForFunction(() => !history.state?.deep);
+
+  await page.getByRole('button', { name: 'Away' }).tap();
+  await page.locator('.sh-card').waitFor();
+  await page.goBack();
+  await page.locator('.hs-sheet').waitFor({ state: 'hidden' });
+  assert.ok(await page.locator('.hr-row').first().isVisible(), 'still in the app');
+  assert.deepEqual(problems, []);
+  await ctx.close();
+});
+
+test('connecting by hand: a wrong key says so, the relay\'s setup link fills in both boxes, and it can be disconnected', async () => {
+  const { ctx, page } = await openPhone();
+  await page.locator('h1', { hasText: 'Control the heating from this phone' }).waitFor();
+  await page.getByLabel('Relay address').fill(RAD_RELAY);
+  await page.getByLabel('Access key').fill('wrong');
+  await page.getByRole('button', { name: 'Connect' }).tap();
+  await page.locator('.ha-says', { hasText: 'that isn\'t its access key' }).waitFor();
+  assert.equal(await page.evaluate(() => localStorage.getItem('wallpanel.settings.v1')), null, 'a relay that doesn\'t answer isn\'t kept');
+  await page.getByLabel('Relay address').fill(`${RAD_RELAY}/setup?key=${RAD_KEY}`);
+  assert.equal(await page.getByLabel('Access key').inputValue(), RAD_KEY);
+  await page.getByRole('button', { name: 'Connect' }).tap();
+  await page.locator('.hr-row').first().waitFor();
+
+  // A link to another relay asks before replacing this one.
+  await page.evaluate(() => { location.hash = '#relay=other.example.workers.dev&key=zzz'; });
+  await page.locator('h1', { hasText: 'Use this relay instead?' }).waitFor();
+  await page.getByRole('button', { name: 'Cancel' }).tap();
+  await page.locator('.hr-row').first().waitFor();
+
+  await page.getByRole('button', { name: 'Connection' }).tap();
+  await page.getByRole('button', { name: 'Disconnect this phone' }).tap();
+  await page.locator('h1', { hasText: 'Control the heating from this phone' }).waitFor();
+  assert.equal(await page.evaluate(() => JSON.parse(localStorage.getItem('wallpanel.settings.v1')).radiators.key), '');
+  await ctx.close();
+});
+
+test('it looks again each minute while it\'s on screen, says when it can\'t, and fits a phone in light and dark', async () => {
+  const live = await openPhone({ saved: true, clock: 'install' });
+  await live.page.locator('.hr-row').first().waitFor();
+  const looks = () => live.calls.filter((c) => c.service === 'radiators' && c.url.endsWith('?fresh') && c.method === 'GET').length;
+  const n = looks();
+  await live.page.clock.runFor(61e3);
+  await live.page.waitForTimeout(300);
+  assert.equal(looks(), n + 1);
+  await live.page.clock.runFor(10 * 60e3);
+  assert.ok(await live.page.locator('.hr-row').first().isVisible(), 'it doesn\'t close itself like the panel\'s');
+  await live.ctx.close();
+
+  const down = await openPhone({ saved: true, fail: new Set(['radiators']) });
+  await down.page.locator('.hs-note .bad', { hasText: 'eWeLink error 500' }).waitFor();
+  await down.ctx.close();
+
+  for (const dark of [true, false]) for (const viewport of [PHONE, { width: 360, height: 740 }]) {
+    const { ctx, page, problems } = await openPhone({ saved: true, dark, viewport, boiler: boiler() });
+    const fits = async (what) => assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('.heat-screen button, .heat-screen h1, .heat-screen h2, .heat-screen .hr-state')].filter((el) => { const b = el.getBoundingClientRect(); return b.width && !el.closest('.day') && (b.right > innerWidth + 1 || b.left < -1); }).map((el) => `${el.className} ${el.textContent.slice(0, 30)}`)), [], `${what} at ${viewport.width}`);
+    await page.locator('.hr-row').first().waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), dark ? 'dark' : 'light');
+    await fits('rooms');
+    await page.locator('.hr-row[data-id="h-nursery"] .hr-id').tap();
+    await page.getByRole('button', { name: 'Temperature up' }).tap();
+    await fits('a room');
+    await page.getByRole('button', { name: 'Discard' }).tap();
+    await page.goBack();
+    await page.getByRole('button', { name: 'Boost all' }).tap();
+    await fits('boost all');
+    assert.deepEqual(problems, []);
+    await ctx.close();
+  }
+});

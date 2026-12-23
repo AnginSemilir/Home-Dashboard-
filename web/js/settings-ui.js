@@ -1,7 +1,7 @@
 // Settings screen: a setup checklist plus one section per data source. Everything typed
 // here is saved in this browser only.
 
-import { h, describeError } from './util.js';
+import { h, svg, describeError } from './util.js';
 import { exportSettings, importSettings } from './config.js';
 import { Google, redirectUri } from './google.js';
 import { Nest, isCamera, isThermostat, deviceName } from './nest.js';
@@ -20,7 +20,8 @@ import { listTracks, addTrack, removeTrack, MAX_BYTES } from './tracks.js';
 import { Octopus, regionFromTariff } from './octopus.js';
 import { Bright } from './bright.js';
 import { Fuse, normaliseDateAnswer, chartSummary } from './fuse.js';
-import { Radiators, newAccessKey } from './radiators.js';
+import { Radiators, newAccessKey, phoneLink } from './radiators.js';
+import { qrSvg } from './qr.js';
 import { slotWhen, untilWords } from './ui.js';
 
 const ENV_LABEL = {
@@ -546,8 +547,9 @@ export function openSettings(root, ctx) {
   // Radiators
   const radKey = input(draft.radiators, 'key', { type: 'password' });
   const radKeyOut = h('div', { class: 'help' });
+  const phone = h('div', { class: 'phone-code' });
   const rads = h('section', {}, h('h2', {}, 'Radiators (optional)'),
-    h('div', { class: 'help' }, 'Sonoff TRVZB radiator valves from the eWeLink app, through your own free relay on Cloudflare, which also lets Claude change them. One-off setup in docs/radiators.md. A tap on the Indoor tile opens them.'),
+    h('div', { class: 'help' }, 'Sonoff TRVZB radiator valves from the eWeLink app, through your own free relay on Cloudflare, which also lets Claude change them. One-off setup in docs/radiators.md. The Heating button opens them.'),
     field('Relay address', input(draft.radiators, 'relay', { placeholder: 'https://radiators-relay.yourname.workers.dev' })),
     field('Access key', radKey, 'The ACCESS_KEY you set on the relay. It is sent only to the relay.'),
     btn('Generate a new key', async () => {
@@ -560,7 +562,13 @@ export function openSettings(root, ctx) {
       say(list.length
         ? `Found ${list.length}: ${list.map((r) => `${r.name}${r.tempC != null ? ` ${r.tempC.toFixed(1)}°` : ''}`).join(', ')}.`
         : "The relay answered, but eWeLink didn't list any radiator valves. Its setup page shows what eWeLink did list (docs/radiators.md).", !list.length);
-    }, true));
+    }, true),
+    btn('Use on a phone', async () => {
+      if (phone.firstChild) { phone.replaceChildren(); return; }
+      if (!new Radiators(draft).configured) throw new Error('Fill in the relay address and access key first');
+      phone.replaceChildren(svg(qrSvg(phoneLink(document.baseURI, draft.radiators))),
+        h('div', { class: 'help' }, 'Scan this with the phone\'s camera and open the link. It opens Heating, already connected, and offers to go on the home screen. Anyone who scans it can control the heating, so only show it to people you want to. Press the button again to hide it.'));
+    }, true), phone);
 
   // Panel
   const bool = (obj, key, label) => {

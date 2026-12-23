@@ -127,6 +127,21 @@ export function atLeast(version, want) {
   return true;
 }
 
+/** The link that sets up the Heating screen on a phone. The key is after the #, which a browser never sends anywhere. */
+export const phoneLink = (site, { relay, key }) => `${new URL('heating/', site)}#relay=${encodeURIComponent(String(relay).replace(/^https:\/\//, '').replace(/\/+$/, ''))}&key=${encodeURIComponent(key)}`;
+
+/** A relay's address and key out of that link, or out of the relay's own setup and Claude links; null if it's neither. */
+export function readRelayLink(text) {
+  let u;
+  try { u = new URL(String(text).trim()); } catch { return null; }
+  const host = (x) => (/^[a-z0-9-]+(\.[a-z0-9-]+)*\.workers\.dev$/i.test(x || '') ? `https://${x.toLowerCase()}` : null);
+  const hash = new URLSearchParams(u.hash.slice(1));
+  if (hash.has('relay')) { const relay = host(hash.get('relay')); return relay ? { relay, key: hash.get('key') || '' } : null; }
+  const relay = u.protocol === 'https:' ? host(u.host) : null;
+  const key = u.searchParams.get('key') || u.pathname.match(/^\/mcp\/([^/]+)/)?.[1] || '';
+  return relay && key ? { relay, key: decodeURIComponent(key) } : null;
+}
+
 /** A new access key for the relay: 32 letters and digits (it goes in Claude's address, so nothing that needs escaping). */
 export function newAccessKey(n = 32) {
   const abc = 'abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // no 0/O or 1/l/I to misread

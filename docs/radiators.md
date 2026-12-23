@@ -33,6 +33,20 @@ The panel checks the radiators every 5 minutes (every 15 at night), and every mi
 
 Boosts are ended by the relay, not the panel, so they end even if the tablet is off. If someone changes the room by hand in the meantime (on the valve, or in the eWeLink app), the boost is forgotten and their change stays.
 
+### On your phone
+
+The Heating screen also works on its own, as an app on a phone's home screen. It doesn't need the rest of the panel.
+
+1. On the panel: Settings → **Radiators** → **Use on a phone**. A code appears.
+2. Scan it with the phone's camera and open the link. The heating opens, already connected.
+3. Press **Add to home screen** at the bottom, if it's there. Otherwise use the browser's own menu.
+
+It works anywhere with an internet connection. It does everything the panel's screen does except **Costs**, which need the panel's gas readings.
+
+The code holds your access key, so anyone who scans it can control the heating. The key is kept in that phone's browser and sent only to your relay. If a phone is lost, change `ACCESS_KEY` on the relay, then update the panel, your other phones and Claude's connector.
+
+No panel to hand? Open `heating/` at the panel's address and type the relay's address and key, or paste the relay's setup link into the first box.
+
 ### How the costs are worked out
 
 They are **estimates**. Gas is metered for the whole house, so there's no reading for a room.

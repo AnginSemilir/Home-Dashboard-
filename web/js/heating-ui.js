@@ -40,6 +40,7 @@ export class HeatingScreen {
    * @param {object} api
    *   data(): { list, at, boiler, version } | null; status(); usage(): the relay's heating log | null; gas(): Fuse's daily
    *   bars; outside(): °C | null; settings; save(); change(ids, change): Promise; toast(text, ms, action); closed()
+   *   alone: true when there's no panel behind it (the phone app): no way out, no costs, and foot() gives more buttons
    */
   constructor(api, tz) {
     this.api = api;
@@ -75,6 +76,8 @@ export class HeatingScreen {
 
   get full() { return atLeast(this.api.data()?.version, NEEDS); }
 
+  get costing() { return this.full && !this.api.alone; }
+
   open() {
     this.touched = Date.now();
     if (!this.isOpen) this.reset();
@@ -92,7 +95,7 @@ export class HeatingScreen {
 
   /** Left alone for a few minutes: close, unless there are changes to a schedule waiting to be saved (then ten). */
   tick(now = Date.now()) {
-    if (this.isOpen && now - this.touched > (this.changed() ? 10 * 60e3 : IDLE_CLOSE)) this.close();
+    if (this.isOpen && !this.api.alone && now - this.touched > (this.changed() ? 10 * 60e3 : IDLE_CLOSE)) this.close();
   }
 
   /** The rooms, with whatever is on its way already showing. */
@@ -168,7 +171,7 @@ export class HeatingScreen {
 
   drawHead(now, data) {
     const inRoom = this.view === 'room';
-    const back = h('button', { class: 'hs-back', type: 'button', 'aria-label': inRoom ? 'Back to all rooms' : 'Back to the panel', onclick: () => (inRoom ? this.go('rooms') : this.close()) }, icon('back'));
+    const back = this.api.alone && !inRoom ? '' : h('button', { class: 'hs-back', type: 'button', 'aria-label': inRoom ? 'Back to all rooms' : 'Back to the panel', onclick: () => (inRoom ? this.go('rooms') : this.close()) }, icon('back'));
     const b = data?.boiler;
     const out = this.api.outside();
     const boiler = b?.enabled ? h('div', { class: `hs-boiler${b.calling ? ' on' : ''}`, role: 'status' }, b.calling ? icon('flame') : null, h('span', {}, boilerSays(b))) : h('div', { class: 'hs-boiler' });
@@ -176,7 +179,7 @@ export class HeatingScreen {
     this.head.replaceChildren(back, h('h1', {}, inRoom ? this.room().name : 'Heating'), boiler,
       out != null ? h('div', { class: 'hs-out' }, `${Math.round(out)}° outside`) : '',
       ...(inRoom || !this.full ? [] : [
-        h('div', { class: 'hs-segs', role: 'group', 'aria-label': 'Show' }, tab('rooms', 'Rooms'), tab('costs', 'Costs')),
+        this.costing ? h('div', { class: 'hs-segs', role: 'group', 'aria-label': 'Show' }, tab('rooms', 'Rooms'), tab('costs', 'Costs')) : '',
         h('button', { class: 'hs-btn', type: 'button', onclick: () => this.ask({ kind: 'boost', c: 21, min: 60 }) }, icon('flame'), 'Boost all'),
         h('button', { class: 'hs-btn', type: 'button', onclick: () => this.ask({ kind: 'away', c: 14, min: 2880 }) }, icon('away'), 'Away'),
       ]));
@@ -203,19 +206,19 @@ export class HeatingScreen {
     if (!rooms.length) {
       return [h('div', { class: 'hs-empty' }, this.api.status()?.error ? 'No radiators to show yet.' : data ? 'eWeLink didn\'t list any radiator valves. The relay\'s setup page shows what it did list.' : 'Asking eWeLink…')];
     }
-    const c = this.full ? this.cost('today', now) : null;
+    const c = this.costing ? this.cost('today', now) : null;
     const min = minuteOf(now, this.tz);
     const axis = h('div', { class: 'hr-axis', 'aria-hidden': 'true' }, h('div', { class: 'hr-hours' },
       ...[0, 3, 6, 9, 12, 15, 18, 21, 24].filter((x) => Math.abs(x * 60 - min) > 85).map((x) => h('span', { style: { left: pct(x / 24) } }, clock(x * 60).replace(/^00:00$/, x ? '24:00' : '00:00'))),
       h('b', { style: { left: pct(min / 1440) } }, hhmm(now, this.tz))), ...(this.full ? [h('span', {}, c ? 'Today' : ''), h('span', {}, 'Boost to')] : []));
     const off = rooms.filter((r) => r.online && (r.boost || r.mode === 'manual'));
     return [
-      h('div', { class: 'hr-list' }, axis, ...rooms.map((r) => this.drawRow(r, now, c?.rooms[r.id]))),
+      h('div', { class: `hr-list${this.api.alone ? ' no-cost' : ''}` }, axis, ...rooms.map((r) => this.drawRow(r, now, c?.rooms[r.id]))),
       h('footer', { class: 'hr-foot' },
         this.full ? h('div', { class: 'hr-key' },
           h('span', {}, h('i', { class: 'k-plan' }), 'planned'), h('span', {}, h('i', { class: 'k-real' }), 'measured'), h('span', {}, h('i', { class: 'k-heat' }), 'radiator on')) : h('span'),
         c ? h('div', { class: 'hr-total' }, `About ${money(c.pence)} of heating so far today`) : h('span'),
-        this.full && (off.length > 1 || off.some((r) => !r.boost)) ? h('button', { class: 'hs-btn', type: 'button', onclick: () => this.setMode(off, 'schedule') }, icon('clock'), off.length === 1 ? `Put ${off[0].name} back on schedule` : `Put ${off.length} rooms back on schedule`) : h('span')),
+        this.full && (off.length > 1 || off.some((r) => !r.boost)) ? h('button', { class: 'hs-btn', type: 'button', onclick: () => this.setMode(off, 'schedule') }, icon('clock'), off.length === 1 ? `Put ${off[0].name} back on schedule` : `Put ${off.length} rooms back on schedule`) : h('span'), ...(this.api.foot?.() || [])),
     ];
   }
 
@@ -350,7 +353,7 @@ export class HeatingScreen {
       h('div', { class: 'keep-chips' }, chip(60, '1 hour'), chip(120, '2 hours'),
         next && next.at - now < 24 * 3600e3 && next.at - now > 10 * 60e3 ? chip('next', `Until ${hhmm(next.at, this.tz)}`) : chip(240, '4 hours'), chip('hold', 'Until changed'))) : null;
     const mode = (m, ico, label) => h('button', { class: `hs-btn wide${r.mode === m && !turning ? ' on' : ''}`, type: 'button', 'aria-pressed': String(r.mode === m && !turning), disabled: !usable, onclick: () => { this.drop(); if (r.mode !== m || r.boost) this.setMode([r], m); else this.render(); } }, icon(ico), label);
-    const cost = this.full ? [this.cost('today', now), this.cost('week', now)] : null;
+    const cost = this.costing ? [this.cost('today', now), this.cost('week', now)] : null;
     return h('section', { class: `rm-now${r.busy ? ' busy' : ''}` },
       h('div', { class: 'dial' }, face, h('div', { class: 'dial-mid' }, big, under), step(-0.5, 'cooler'), step(0.5, 'warmer')),
       h('p', { class: 'rm-says' }, this.says(r, now, target, turning, keep)),
