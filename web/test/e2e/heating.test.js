@@ -311,3 +311,65 @@ test('everything fits, at both sizes, and it closes by itself when left', async 
   assert.ok(await page.locator('#heating').isHidden());
   await ctx.close();
 });
+
+test('a room not in use: held low until a day, left out of Boost all, and boosted without losing that', async () => {
+  const { ctx, page, calls, problems } = await openHeating({ house: true });
+  await page.locator('.hr-row[data-id="h-living"] .hr-id').click();
+  await page.getByRole('button', { name: 'Not in use' }).click();
+  await page.getByRole('button', { name: 'Cooler', exact: true }).click();
+  await page.getByRole('button', { name: '2 weeks' }).click();
+  await page.getByRole('button', { name: 'A day later' }).click();
+  await page.getByRole('button', { name: 'Keep at 11.5° until Sat 10 Oct' }).click();
+  await toast(page, 'Living room: 11.5° until Sat 10 Oct');
+  // From 09:41 today to the start of that day.
+  assert.deepEqual(asked(calls).at(-1), { radiator: 'h-living', boost: { temperature: 11.5, minutes: 14 * 1440 + 14 * 60 + 19, away: true } });
+  await page.locator('.rm-says', { hasText: 'Not in use: 11.5° until Sat 10 Oct, then back to its schedule.' }).waitFor();
+  assert.ok(await page.getByRole('button', { name: 'Change dates' }).isVisible());
+
+  // Turned up from here: an hour, then low again.
+  await page.getByRole('button', { name: 'Living room warmer' }).click();
+  await page.locator('.rm-says', { hasText: '12° for 1 hour, then back to 11.5° until Sat 10 Oct.' }).waitFor();
+  await toast(page, 'Living room: 12° for 1 hour');
+  await page.locator('.rm-says', { hasText: /^12° for another .*, then back to 11\.5° until Sat 10 Oct\./ }).waitFor();
+  await page.getByRole('button', { name: 'Back to all rooms' }).click();
+  await page.getByRole('button', { name: 'Stop the boost in Living room' }).click();
+  await toast(page, 'Living room: back to 11.5° until Sat 10 Oct');
+  await page.waitForFunction(() => document.querySelector('.hr-row[data-id="h-living"] .hr-state').textContent === 'Not in use until Sat 10 Oct');
+  assert.equal(sets(calls).at(-1).params.manTargetTemp, 115);
+
+  await page.getByRole('button', { name: 'Boost all' }).click();
+  await page.locator('.sh-card p', { hasText: 'Living room isn\'t in use, so it stays at 11.5°.' }).waitFor();
+  await page.getByRole('button', { name: /^Boost to 21° until/ }).click();
+  await page.waitForFunction(() => document.querySelector('.hr-row[data-id="h-tv"] .hr-state')?.textContent.startsWith('Boost to 21°'));
+  await toast(page, 'Nursery: 20°');
+  assert.ok(!asked(calls).slice(-2).flatMap((b) => b.radiator).includes('h-living'));
+  await page.getByRole('button', { name: /^Put 7 rooms back on schedule/ }).click();
+  await page.waitForFunction(() => !document.querySelector('.hr-boost.on'));
+  assert.equal(await state(page, 'h-living'), 'Not in use until Sat 10 Oct');
+
+  // In use again.
+  await page.locator('.hr-row[data-id="h-living"] .hr-id').click();
+  await page.getByRole('button', { name: 'Back to schedule' }).click();
+  await toast(page, 'Living room: back on schedule');
+  assert.equal(sets(calls).at(-1).params.workMode, '2');
+  assert.deepEqual(problems, []);
+  await ctx.close();
+});
+
+test('a room not in use with version 1.4 of the relay: up to 14 days, and it can be ended from the list', async () => {
+  const { ctx, page, calls, problems } = await openHeating({ house: true, relay14: true });
+  await page.locator('.hr-row[data-id="h-spare"] .hr-id').click();
+  await page.getByRole('button', { name: 'Not in use' }).click();
+  assert.equal(await page.getByRole('button', { name: '4 weeks' }).count(), 0);
+  await page.getByRole('button', { name: '2 weeks' }).click();
+  assert.ok(await page.getByRole('button', { name: 'A day later' }).isDisabled());
+  await page.getByRole('button', { name: /^Keep at 12° until Fri 9 Oct/ }).click();
+  await toast(page, 'Spare bedroom: 12° until Fri 9 Oct');
+  await page.getByRole('button', { name: 'Back to all rooms' }).click();
+  await page.getByRole('button', { name: 'Use Spare bedroom again now' }).click();
+  await toast(page, 'Spare bedroom: in use again');
+  assert.equal(sets(calls).at(-1).params.workMode, '2');
+  assert.equal(calls.filter((c) => c.service === 'radiators' && c.url.endsWith('/energy')).length, 0, 'no readings shared with a relay that can\'t take them');
+  assert.deepEqual(problems, []);
+  await ctx.close();
+});

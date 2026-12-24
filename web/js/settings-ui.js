@@ -567,7 +567,7 @@ export function openSettings(root, ctx) {
       if (phone.firstChild) { phone.replaceChildren(); return; }
       if (!new Radiators(draft).configured) throw new Error('Fill in the relay address and access key first');
       phone.replaceChildren(svg(qrSvg(phoneLink(document.baseURI, draft.radiators))),
-        h('div', { class: 'help' }, 'Scan this with the phone\'s camera and open the link. It opens Heating, already connected, and offers to go on the home screen. Anyone who scans it can control the heating, so only show it to people you want to. Press the button again to hide it.'));
+        h('div', { class: 'help' }, 'Scan this with the phone\'s camera and open the link. It opens Heating, already connected, and offers to go on the home screen. Anyone who scans it can control the heating and see your gas and electricity use, so only show it to people you want to. Press the button again to hide it.'));
     }, true), phone);
 
   // Panel

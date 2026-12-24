@@ -29,6 +29,7 @@ export async function openPanel(env, {
   boiler, // the relay's boiler rule state (mocks.js)
   house, // true: eight valves with their own weeks, rather than five
   oldRelay, // true: a relay from before boosts, schedules and the heating log
+  relay14, // true: a relay from before rooms not in use, and shared gas and electricity
   heatLog, // false: a relay that has recorded nothing yet
 } = {}) {
   // `geolocation`: { latitude, longitude } the tablet reports (location allowed); by default it's refused.
@@ -40,7 +41,7 @@ export async function openPanel(env, {
   page.on('pageerror', (e) => problems.push(e.message));
   if (clock === 'install') await page.clock.install({ time: now });
   else await page.clock.setFixedTime(now);
-  const calls = await installMocks(page, { now, dayStart: dayStartOf(now), fail, xss, kiaReading, homeMiniStopsAt, readingsUntil, brightUntil, glow, brightAccount, fuseUntil, fuseNoGas, fuseNoElec, boiler, house, oldRelay, heatLog });
+  const calls = await installMocks(page, { now, dayStart: dayStartOf(now), fail, xss, kiaReading, homeMiniStopsAt, readingsUntil, brightUntil, glow, brightAccount, fuseUntil, fuseNoGas, fuseNoElec, boiler, house, oldRelay, relay14, heatLog });
   // PANEL_STYLE / PANEL_THEME run the whole suite in another look (CI runs every style).
   style ??= process.env.PANEL_STYLE;
   theme ??= process.env.PANEL_THEME;

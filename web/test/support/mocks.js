@@ -2,6 +2,8 @@
 // Prices, telemetry, weather and events are generated around the given "now".
 
 import { encryptReading } from '../../js/kia.js';
+import { startOfDay, dayKey } from '../../js/time.js';
+import { packEnergy, monthOf, yearOf } from '../../js/energy.js';
 import { makeRelay } from '../../../relay/radiators-relay.js';
 
 export const ACCOUNT = 'A-1234ABCD';
@@ -46,6 +48,32 @@ export function houseThings() {
     trv(7, 'TV room', trvWeek(day('06:30', '21:00', 21, 16)), { temperature: '209', curTargetTemp: 210 }),
     trv(8, 'Utility room', trvWeek(flat(16)), { temperature: '184', curTargetTemp: 160 }),
   ];
+}
+
+/** Gas and electricity as the panel leaves them with the relay: made up, but steady from run to run. Gas is read once a day. */
+export function houseEnergy(now, tz = 'Europe/London') {
+  const wobble = (n) => ((n * 7919) % 17) / 17 - 0.5;
+  const today = startOfDay(now, tz), bar = (start, end, kwh, rate, standingP, inProgress = false) => ({ start, end, kwh, pence: kwh * rate + standingP, standingP, inProgress });
+  const elecHour = (t) => { const hr = new Date(t).getUTCHours(); return hr < 6 ? 0.12 : hr >= 16 && hr < 21 ? 0.75 + 0.3 * wobble(t / 3600e3) : 0.33 + 0.2 * wobble(t / 3600e3); };
+  const hoursOf = (d) => Array.from({ length: 24 }, (_, i) => d + i * 3600e3).filter((t) => t < now).map((t) => { const part = t + 3600e3 > now; return bar(t, t + 3600e3, elecHour(t) * (part ? 0.5 : 1), 24.6, 2.2, part); });
+  const daysOf = (from, to, gas) => {
+    const out = [];
+    for (let i = 0, d = from; d < Math.min(to, now); d = startOfDay(from, tz, ++i)) {
+      const n = Math.round(d / 864e5), late = gas && d >= startOfDay(now, tz, -1);
+      if (late) out.push(bar(d, startOfDay(d, tz, 1), 0, 0, 28)); // not read yet: only its standing charge
+      else out.push(gas ? bar(d, startOfDay(d, tz, 1), 44 + 26 * wobble(n), 6.2, 28) : bar(d, startOfDay(d, tz, 1), 9.2 + 4 * wobble(n + 3), 24.6, 52.8, d === today));
+    }
+    return out;
+  };
+  const yr = yearOf(now, tz), months = (gas) => Array.from({ length: 12 }, (_, i) => monthOf(yr.start + (i * 30.5 + 5) * 864e5, 0, tz)).filter((m) => m.start < now)
+    .map((m) => bar(m.start, m.end, gas ? [1400, 1180, 900, 520, 240, 150, 140, 150, 230, 620, 980, 1300][m.month - 1] : 270 + 40 * wobble(m.month), gas ? 6.2 : 24.6, gas ? 860 : 1600, m.end > now));
+  const pid = 'p', both = (key, elec, gas) => ({ [key]: { pid, elec, gas, has: { elec: true, gas: true } } });
+  const m0 = monthOf(now, 0, tz), m1 = monthOf(now, -1, tz), y = startOfDay(now, tz, -1);
+  return packEnergy({
+    pid, days: { ...both(dayKey(today, tz), hoursOf(today), []), ...both(dayKey(y, tz), hoursOf(y), []) },
+    ranges: { ...both(m0.key, daysOf(m0.start, m0.end, false), daysOf(m0.start, m0.end, true)), ...both(m1.key, daysOf(m1.start, m1.end, false), daysOf(m1.start, m1.end, true)), ...both(yr.key, months(false), months(true)) },
+    heating: { sizes: { 'h-living': 'l' }, noValve: 's', baseKwh: 6, gasP: 8.5 },
+  });
 }
 
 /** The relay's heating log for those valves, as it answers /radiators/usage: made up, but steady from run to run. */
@@ -207,7 +235,7 @@ export function fullSettings(now) {
  * Install fake network for a Playwright page. Returns a log of calls, and `fail` to make a
  * service return errors (e.g. fail.add('octopus')).
  */
-export async function installMocks(page, { now, dayStart, fail = new Set(), kiaReading, xss = false, homeMiniStopsAt, readingsUntil, brightUntil, glow = false, brightAccount = 'one', fuseUntil, fuseNoGas = false, fuseNoElec = false, boiler, house = false, oldRelay = false, heatLog } = {}) {
+export async function installMocks(page, { now, dayStart, fail = new Set(), kiaReading, xss = false, homeMiniStopsAt, readingsUntil, brightUntil, glow = false, brightAccount = 'one', fuseUntil, fuseNoGas = false, fuseNoElec = false, boiler, house = false, oldRelay = false, relay14 = false, energy, heatLog } = {}) {
   const calls = [];
   const json = (route, body, status = 200) => route.fulfill({ status, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify(body) });
   const kiaPayload = await encryptReading(kiaReading || { battery: 78, range: 182, charging: false, plugged: false, updated: now - 2 * 3600e3 }, KIA_KEY);
@@ -593,6 +621,8 @@ export async function installMocks(page, { now, dayStart, fail = new Set(), kiaR
   const fakeKv = new Map([['ewelink', JSON.stringify({ at: 'at-test', rt: 'rt-test', atExpires: Date.now() + 20 * 864e5, rtExpires: Date.now() + 50 * 864e5, region: 'eu', renewed: Date.now() })]]);
   // `boiler`: the boiler rule's last decision, as the relay keeps it (the rule itself is tested in the unit tests).
   if (boiler) fakeKv.set('boiler', JSON.stringify(boiler));
+  // `energy`: gas and electricity readings the panel has left there (houseEnergy), or { at, data }.
+  if (energy) fakeKv.set('energy', JSON.stringify(energy.data ? energy : { at: Date.now(), data: energy }));
   const relayEnv = { EWELINK_APP_ID: 'APPIDTEST', EWELINK_APP_SECRET: 'secret-test', ACCESS_KEY: RAD_KEY, ...(boiler ? { GOOGLE_CLIENT_ID: 'cid', GOOGLE_CLIENT_SECRET: 'gs', NEST_PROJECT_ID: 'proj' } : {}), TOKENS: { get: async (k, t) => (fakeKv.has(k) ? (t === 'json' ? JSON.parse(fakeKv.get(k)) : fakeKv.get(k)) : null), put: async (k, v) => { fakeKv.set(k, v); }, delete: async (k) => { fakeKv.delete(k); } } };
   const relay = makeRelay({
     gap: 0,
@@ -625,6 +655,8 @@ export async function installMocks(page, { now, dayStart, fail = new Set(), kiaR
     let body = res.status === 204 ? '' : await res.text();
     // An older relay: no version, weeks or boosts in its answers.
     if (oldRelay && body.startsWith('{')) { const j = JSON.parse(body); delete j.version; for (const r of j.radiators || []) { delete r.week; delete r.boost; } body = JSON.stringify(j); }
+    // Version 1.4: it doesn't know about rooms not in use.
+    if (relay14 && body.startsWith('{')) { const j = JSON.parse(body); if (j.version) j.version = '1.4.0'; for (const r of j.radiators || []) if (r.boost) { delete r.boost.away; delete r.boost.then; } body = JSON.stringify(j); }
     return route.fulfill({ status: res.status, body, headers: { 'content-type': res.headers.get('content-type') || 'text/plain', ...cors } });
   });
 

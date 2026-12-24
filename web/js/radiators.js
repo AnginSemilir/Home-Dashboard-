@@ -4,6 +4,7 @@
 // keeps the relay's address and your access key, and sends the key to the relay alone.
 
 import { fetchJSON } from './util.js';
+import { readEnergy } from './energy.js';
 
 export const MIN_C = 4, MAX_C = 35, STEP = 0.5;
 export const MODE_LABEL = { schedule: 'Schedule', manual: 'Manual', off: 'Off' };
@@ -27,6 +28,14 @@ function cleanWeek(w) {
 
 const num = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
+/** A temperature for a while: { c, until, back, away, then }. `away`: the room isn't in use; `then`: it isn't, once this ends. */
+function cleanBoost(b, now) {
+  if (num(b?.c) == null || !(num(b.leftMs) > 0)) return null;
+  const then = num(b.then?.c) != null && num(b.then.leftMs) > b.leftMs ? { c: b.then.c, until: now + b.then.leftMs } : null;
+  // Before version 1.5 the relay didn't say, so a long one counts.
+  return { c: b.c, until: now + b.leftMs, back: b.back in MODE_LABEL ? b.back : 'schedule', away: b.away ?? b.leftMs > 24 * 3600e3, then };
+}
+
 /** Keep only what the panel shows, as the right types (the relay's answer is checked, not trusted). */
 export function cleanList(list, now = Date.now()) {
   if (!Array.isArray(list)) throw new Error('The relay sent something that isn\'t a list of radiators');
@@ -42,7 +51,7 @@ export function cleanList(list, now = Date.now()) {
     battery: num(r.battery),
     week: cleanWeek(r.week),
     // Time left, not an end time, so a tablet clock that's wrong doesn't matter.
-    boost: num(r.boost?.c) != null && num(r.boost.leftMs) > 0 ? { c: r.boost.c, until: now + r.boost.leftMs, back: r.boost.back in MODE_LABEL ? r.boost.back : 'schedule' } : null,
+    boost: cleanBoost(r.boost, now),
   }));
 }
 
@@ -96,6 +105,10 @@ export class Radiators {
 
   /** How long each room has heated, by day, and the last day's temperatures by the half hour. */
   async usage() { return cleanUsage(await this.#ask('/radiators/usage')); }
+
+  /** Leave the house's gas and electricity readings for the phone app (energy.js), or read what was left. */
+  async shareEnergy(readings) { return this.#ask('/radiators/energy', { method: 'POST', body: JSON.stringify(readings) }); }
+  async energy() { return readEnergy(await this.#ask('/radiators/energy')); }
 }
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;

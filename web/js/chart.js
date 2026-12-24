@@ -294,13 +294,14 @@ const poundStep = (max) => {
   return 2000;
 };
 const pounds0 = (v) => `£${+v.toFixed(2)}`;
+const poundsOf = (v) => (v < 0.995 ? `${Math.round(v * 100)}p` : `£${v.toFixed(2)}`);
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 /** A bar with a square top (the lower segment of a stack). */
 const flatBar = (x, w, yTop, yBot) => `M${f1(x)} ${f1(yBot)}V${f1(yTop)}h${f1(w)}V${f1(yBot)}Z`;
 
 /**
- * Fuse's usage as an SVG string, for a day (`level` 'hour': 24 bars), a month ('day') or a year ('month').
+ * Fuse's usage as an SVG string, for a day (`level` 'hour': 24 bars), a week or month ('day') or a year ('month').
  * Split (the default): a row of bars for each fuel on one shared time axis but each with its own kWh scale
  * (the two aren't comparable, and one scale would flatten the smaller). Stacked: one plot of what each bar
  * cost in pounds, electricity at the bottom and gas on top. The bar in progress is lighter: it's "so far".
@@ -322,7 +323,8 @@ export function renderFuseChart({ rows, stacked = false, minPounds = 0.25, level
   const x = (t) => padL + ((t - from) / (to - from)) * plotW;
   const unit = { hour: 'hour', day: 'day', month: 'month' }[level];
   const colour = (f) => FUSE_FALLBACK[f] || '#888';
-  const out = [`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" class="chart-svg use-svg fuse-svg" role="img" aria-label="${stacked ? 'What electricity and gas cost' : 'Electricity and gas used'} in each ${unit} ${/^(today|yesterday)$/.test(day) ? day : `(${day})`}">`];
+  const fuels = rows.length === 1 ? rows[0].label.toLowerCase() : 'electricity and gas';
+  const out = [`<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" class="chart-svg use-svg fuse-svg" role="img" aria-label="${stacked ? `What ${fuels} cost` : `${fuels[0].toUpperCase()}${fuels.slice(1)} used`} in each ${unit} ${/^(today|yesterday)$/.test(day) ? day : `(${day})`}">`];
   const bars = [], hits = [], over = [];
   const box = (b) => {
     const x0 = x(b.start), x1 = x(Math.min(b.end, to));
@@ -352,7 +354,7 @@ export function renderFuseChart({ rows, stacked = false, minPounds = 0.25, level
     for (let v = 0; v <= topV + 1e-9; v += step) {
       const yy = Math.round(y(v)) + 0.5;
       out.push(`<line x1="${padL}" x2="${W - padR}" y1="${yy}" y2="${yy}" class="${v === 0 ? 'ch-zero' : 'ch-grid'}"/>`);
-      out.push(`<text x="${padL - Math.round(fs * 0.6)}" y="${f1(yy + fs * 0.35)}" text-anchor="end" class="ch-y">${pounds0(v)}</text>`);
+      out.push(`<text x="${padL - Math.round(fs * 0.6)}" y="${f1(yy + fs * 0.35)}" text-anchor="end" class="ch-y">${topV < 1 ? `${Math.round(v * 100)}p` : pounds0(v)}</text>`);
     }
     if (!cols.length) emptyNote(padL + plotW / 2, plotTop + (base - plotTop) * 0.5, '');
     let biggest = null;
@@ -373,7 +375,7 @@ export function renderFuseChart({ rows, stacked = false, minPounds = 0.25, level
       const get = (f, k) => c.parts.find((p) => p.fuel === f)?.h[k] ?? 0;
       hit(b, plotTop, base, `data-fuel="both" data-sofar="${b.inProgress ? 1 : 0}" data-elec-kwh="${get('elec', 'kwh')}" data-elec-pence="${get('elec', 'pence')}" data-gas-kwh="${get('gas', 'kwh')}" data-gas-pence="${get('gas', 'pence')}"`);
     }
-    if (biggest && biggest.tot > 0 && biggest.yTop - fs * 0.8 > plotTop - fs * 0.2) over.push(valueLabel(biggest.cx, biggest.yTop - fs * 0.45, pounds0(biggest.tot)));
+    if (biggest && biggest.tot > 0 && biggest.yTop - fs * 0.8 > plotTop - fs * 0.2) over.push(valueLabel(biggest.cx, biggest.yTop - fs * 0.45, poundsOf(biggest.tot)));
   } else {
     rows.forEach((row, i) => {
       const top = padT + i * (rowH + gap);
@@ -427,7 +429,7 @@ export function renderFuseChart({ rows, stacked = false, minPounds = 0.25, level
   if (level === 'hour') {
     for (let t = Math.ceil(from / 3600e3) * 3600e3; t < to; t += 3600e3) {
       const p = partsInTz(t, tz);
-      if (p.min !== 0 || p.h % 3 !== 0) continue;
+      if (p.min !== 0 || p.h % (plotW < fs * 30 ? 6 : 3) !== 0) continue;
       const xx = x(t);
       if (xx > W - padR - fs * 1.6) continue;
       out.push(`<text x="${tickAt(xx)}" y="${labelY}" text-anchor="middle" class="ch-x">${String(p.h).padStart(2, '0')}:00</text>`);
@@ -435,11 +437,12 @@ export function renderFuseChart({ rows, stacked = false, minPounds = 0.25, level
   } else if (level === 'day') {
     const days = Math.round((to - from) / 864e5);
     for (let d = 1; d <= days; d++) {
-      if (d !== 1 && d % 5 !== 0) continue;
-      if (days - d < 2 && d !== days && d !== 1) continue; // not squeezed against the end
+      const week = days <= 10; // a week: each day by its name
+      if (!week && d !== 1 && d % 5 !== 0) continue;
+      if (!week && days - d < 2 && d !== days && d !== 1) continue; // not squeezed against the end
       const t = from + (d - 1) * 864e5 + 12 * 3600e3; // midday: clear of the clock change
       const xx = (x(t - 12 * 3600e3) + x(t + 12 * 3600e3)) / 2;
-      out.push(`<text x="${tickAt(xx)}" y="${labelY}" text-anchor="middle" class="ch-x">${d}</text>`);
+      out.push(`<text x="${tickAt(xx)}" y="${labelY}" text-anchor="middle" class="ch-x">${week ? weekdayShort(t, tz) : d}</text>`);
     }
   } else {
     const yr = partsInTz(from + 6 * 3600e3, tz).y;

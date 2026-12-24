@@ -9,7 +9,8 @@
 // radiators run the boiler: every 2 minutes, while any radiator is heating it turns the Nest up so the boiler fires,
 // and once none is, back down. A boost (a temperature for a while) is ended by the same trigger, so it ends even if
 // the panel is off. It stores the two sign-ins, that rule's last decision, the boosts under way, and how long each
-// room heated each day for the last two months (what the panel's costs are worked out from).
+// room heated each day for the last two months (what the panel's costs are worked out from), and the latest gas and
+// electricity readings the panel shares, for your phone to show.
 // Setup: docs/radiators.md. Tests: web/test/unit/radiators-relay.test.js.
 //
 // To deploy: Cloudflare dashboard → Workers & Pages → Create → Create Worker → Edit code, paste this whole file, Deploy.
@@ -41,10 +42,12 @@ const LIST_FRESH = 30e3; // reuse eWeLink's answer for 30 s: the free app allows
 const GAP = 600; // ms between calls when changing several radiators (eWeLink asks for 500 ms or more)
 const STATE_LIFE = 15 * 60e3; // how long a Connect eWeLink link stays valid
 export const MIN_C = 4, MAX_C = 35;
-const VERSION = '1.4.0';
+const VERSION = '1.5.0';
 const TIMEOUT = 15e3; // give up on eWeLink or Google after this long, rather than hang
 const HEARTBEAT = 10 * 60e3; // save that the boiler rule ran at least this often (144 KV writes a day, of 1,000)
-const BOOST_MIN = 5, BOOST_MAX = 14 * 24 * 60; // minutes a boost can last (two weeks: also "away")
+const BOOST_MIN = 5, BOOST_MAX = 90 * 24 * 60; // minutes a boost can last
+const AWAY_FROM = 24 * 60; // some rooms held for this long or more aren't in use (all of them: the house is empty)
+const ENERGY_MAX = 64 * 1024; // characters of gas and electricity readings the panel can share with your phone
 const HALF_HOUR = 30 * 60e3;
 const TRACE = 48; // half hours of temperatures and heating kept for the panel's charts: a day
 const LOG_DAYS = 62; // days of heating minutes kept: this month and last
@@ -355,7 +358,8 @@ export function describe(r) {
   const parts = [r.tempC != null ? `${fmt(r.tempC)}°C now` : 'room temperature not known'];
   if (r.mode === 'off') parts.push(`off (only keeps the room above ${fmt(r.offC ?? r.targetC)}°C)`);
   else parts.push(`target ${fmt(r.targetC)}°C (${r.mode === 'schedule' ? 'following its schedule' : r.mode === 'manual' ? 'manual: not following its schedule' : 'mode not known'})`);
-  if (r.boost) parts.push(`for ${leftWords(r.boost.leftMs)} more, then ${r.boost.back === 'schedule' ? 'back on its schedule' : r.boost.back === 'off' ? 'off again' : 'back to what it was'}`);
+  if (r.boost?.away) parts.push('not in use');
+  if (r.boost) parts.push(`for ${leftWords(r.boost.leftMs)} more, then ${r.boost.then ? `${fmt(r.boost.then.c)}°C while it isn't in use` : r.boost.back === 'schedule' ? 'back on its schedule' : r.boost.back === 'off' ? 'off again' : 'back to what it was'}`);
   parts.push(r.heating ? 'valve open, heating' : 'not heating');
   if (r.battery != null) parts.push(`battery ${r.battery}%`);
   if (!r.online) parts.push('OFFLINE in eWeLink');
@@ -450,7 +454,7 @@ export const TOOLS = [
   {
     name: 'boost_radiator',
     title: 'Change a radiator for a while',
-    description: 'Hold one radiator, or all of them, at a temperature for a while, then put it back to what it was doing (usually its schedule) by itself. Use it for "warm the living room for an hour" or "turn everything down until tomorrow". minutes 0 ends a boost now.',
+    description: 'Hold one radiator, or all of them, at a temperature for a while, then put it back to what it was doing (usually its schedule) by itself. Use it for "warm the living room for an hour" or "turn everything down until tomorrow". For a room nobody will use for days or weeks, give a low temperature (12°C, say) and the whole time: a shorter boost during that time goes back to it. minutes 0 ends a boost now.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -640,10 +644,11 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
   }
 
   // --- Boosts: a temperature for a while. The trigger ends them, so they end even if the panel is off. ---
-  // Each room's is its own KV key, boost:<id> = { from, until, c, back: { mode, manualC } }, so two changes at once can't
-  // lose one. It's written before the valve is changed: if anything fails in between, the boost is found not to match
-  // the valve later and is dropped without touching it. KV can take a minute to show a change everywhere, so this
-  // worker's own latest changes are remembered too.
+  // Each room's is its own KV key, boost:<id> = { from, until, c, back: { mode, manualC }, away, under }, so two changes
+  // at once can't lose one. `away`: the room isn't in use. Anything shorter on top of that keeps it as `under`:
+  // { until, c }, and goes back to it. A boost is written before the valve is changed: if anything fails in between, it's
+  // found not to match the valve later and is dropped without touching it. KV can take a minute to show a change
+  // everywhere, so this worker's own latest changes are remembered too.
   const boostMem = new Map(); // id → { at, b: the boost, or null once ended }
   const loadBoosts = async (env, list, now = Date.now()) => Object.fromEntries((await Promise.all(list.map(async ({ id }) => {
     const m = boostMem.get(id);
@@ -662,17 +667,25 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
    */
   const boosted = (x, b, now = Date.now()) => (x.mode === 'manual' && x.manualC === b.c) || now - b.from < 3 * 60e3;
 
-  async function boost(env, who, { temperature, minutes }) {
+  /** Boosts kept by version 1.4 don't say: the long ones. */
+  const notInUse = (b) => b.away ?? b.until - b.from >= AWAY_FROM * 60e3;
+
+  async function boost(env, who, { temperature, minutes, away: said }) {
     const { c } = changeFor({ temperature: temperature ?? NaN });
     const min = Number(minutes);
-    if (!Number.isFinite(min) || min < BOOST_MIN || min > BOOST_MAX) throw new Problem(400, `A boost lasts from ${BOOST_MIN} minutes to 14 days.`);
-    const targets = pick(await radiators(env, { fresh: true }), who);
+    if (!Number.isFinite(min) || min < BOOST_MIN || min > BOOST_MAX) throw new Problem(400, `A boost lasts from ${BOOST_MIN} minutes to 90 days.`);
+    const every = await radiators(env, { fresh: true }), targets = pick(every, who);
+    const away = typeof said === 'boolean' ? said : min >= AWAY_FROM && targets.length < every.length;
     const had = await loadBoosts(env, targets);
     const from = Date.now(), until = from + Math.round(min * 60e3);
     for (const x of targets) {
-      // A second boost keeps what the first would have gone back to.
-      const old = had[x.id] && boosted(x, had[x.id]) ? had[x.id].back : null;
-      await saveBoost(env, x.id, { from, until, c, back: old || { mode: MODE_CODE[x.mode] ? x.mode : 'schedule', manualC: x.manualC } });
+      // A second boost keeps what the first would have gone back to; one that ends sooner keeps the room out of use too.
+      const old = had[x.id] && boosted(x, had[x.id]) ? had[x.id] : null;
+      const under = away || !old ? null : notInUse(old) ? { until: old.until, c: old.c } : old.under;
+      await saveBoost(env, x.id, {
+        from, until, c, back: old?.back || { mode: MODE_CODE[x.mode] ? x.mode : 'schedule', manualC: x.manualC },
+        away, ...(under?.until > until ? { under } : {}),
+      });
     }
     const r = await change(env, targets.map((x) => x.id), { temperature: c });
     // Those that didn't take it have nothing to go back from (or still have their old boost).
@@ -691,11 +704,19 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
     for (const id of due) {
       const x = list.find((y) => y.id === id), b = all[id];
       if (x && boosted(x, b)) {
-        const wanted = b.back.mode === 'manual' && b.back.manualC != null ? { temperature: b.back.manualC } : { mode: b.back.mode === 'manual' ? 'schedule' : b.back.mode };
+        // Back to a room that isn't in use: that goes on until its own time.
+        const rest = b.under?.until > now + 60e3 ? { from: now, until: b.under.until, c: b.under.c, back: b.back, away: true } : null;
+        if (rest) await saveBoost(env, id, rest);
+        const wanted = rest ? { temperature: rest.c } : b.back.mode === 'manual' && b.back.manualC != null ? { temperature: b.back.manualC } : { mode: b.back.mode === 'manual' ? 'schedule' : b.back.mode };
         const r = await change(env, id, wanted);
         // Not taken (offline, say): try again at the next run, for up to a week.
-        if (r.failed.length && now - b.until < 7 * DAY) { failed.push(...r.failed); continue; }
+        if (r.failed.length && now - b.until < 7 * DAY) {
+          failed.push(...r.failed);
+          if (rest) await saveBoost(env, id, b);
+          continue;
+        }
         done.push(...r.done);
+        if (rest) continue;
       }
       await saveBoost(env, id, null);
     }
@@ -714,7 +735,7 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
     const all = await loadBoosts(env, list, now);
     return list.map((x) => {
       const b = all[x.id];
-      return b && b.until > now && boosted(x, b) ? { ...x, mode: 'manual', manualC: b.c, targetC: b.c, boost: { c: b.c, leftMs: b.until - now, back: b.back.mode } } : x;
+      return b && b.until > now && boosted(x, b) ? { ...x, mode: 'manual', manualC: b.c, targetC: b.c, boost: { c: b.c, leftMs: b.until - now, back: b.back.mode, away: notInUse(b), ...(b.under?.until > b.until ? { then: { c: b.under.c, leftMs: b.under.until - now } } : {}) } } : x;
     });
   }
 
@@ -908,6 +929,21 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
     };
   }
 
+  /** The house's gas and electricity readings: the panel (which is signed in to the supplier) leaves them, your phone reads them. */
+  async function energy(req, env) {
+    if (req.method === 'POST') {
+      const text = await req.text();
+      if (text.length > ENERGY_MAX) throw new Problem(413, 'That\'s too many readings to keep.');
+      let data;
+      try { data = JSON.parse(text); } catch { throw new Problem(400, 'The readings weren\'t JSON.'); }
+      if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Problem(400, 'The readings weren\'t understood.');
+      await env.TOKENS.put('energy', JSON.stringify({ at: Date.now(), data }));
+      return { ok: true };
+    }
+    const kept = await env.TOKENS.get('energy', 'json');
+    return kept ? { agoMs: Math.max(0, Date.now() - kept.at), data: kept.data } : { agoMs: null, data: null };
+  }
+
   // --- MCP (Streamable HTTP, without sessions: every call stands alone) ---
   async function tool(env, name, args) {
     if (name === 'list_radiators') {
@@ -1001,6 +1037,7 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
         }),
       }, 200, cors);
       if (req.method === 'GET' && /\/usage\/?$/.test(url.pathname)) return json(await heatLog(env), 200, cors);
+      if (/\/energy\/?$/.test(url.pathname)) return json(await energy(req, env), 200, cors);
       if (req.method === 'GET') {
         await radiators(env, { fresh: url.searchParams.has('fresh') });
         return await answer();
@@ -1186,7 +1223,7 @@ ${await boilerSection(env, origin, key)}
       const url = new URL(req.url);
       const origin = url.origin;
       const path = url.pathname.replace(/\/+$/, '') || '/';
-      if (path === '/radiators' || path === '/radiators/usage') {
+      if (path === '/radiators' || path === '/radiators/usage' || path === '/radiators/energy') {
         const from = req.headers.get('Origin');
         if (from && from !== PANEL) return new Response('Not allowed', { status: 403 });
         if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });

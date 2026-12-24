@@ -80,6 +80,8 @@
 .blk.low em { bottom: calc(100% + 2px); } /* a cold stretch is too short to hold its number */
 .day.edit .blk.low em { bottom: calc(var(--up) + 0.3em); }
 .blk.boost, .blk.hold { background: color-mix(in srgb, var(--tc) 62%, transparent); }
+/* Not in use: the shape of a boost, only hatched, so it doesn't look like heating. */
+.blk.away { border-top-style: dashed; background: repeating-linear-gradient(-45deg, color-mix(in srgb, var(--tc) 30%, transparent) 0 5px, transparent 5px 11px); }
 .blk.off { border-top-color: var(--faint); background: none; }
 .blk.off em { color: var(--muted); }
 .day .burn { position: absolute; bottom: 0; height: 4px; background: var(--h-hot); }
@@ -157,7 +159,7 @@
 .keep-label { margin-bottom: 0.45em; color: var(--muted); font-size: max(11px, 0.92em); text-align: center; }
 .keep-chips { display: flex; justify-content: center; flex-wrap: wrap; gap: 0.4em; }
 .hs-chip { min-height: max(2.6em, 38px); padding: 0 0.8em; font-size: 0.95em; }
-.rm-modes { display: flex; gap: 0.5em; width: 100%; }
+.rm-modes { display: flex; flex-wrap: wrap; gap: 0.5em; width: 100%; }
 .hs-btn.wide { flex: 1; }
 .rm-cost { margin: 0; color: var(--muted); }
 
@@ -230,6 +232,7 @@
 .sh-close svg { width: 1.5em; height: 1.5em; }
 .sh-temp { display: flex; align-items: center; gap: 1.1em; }
 .sh-temp b { min-width: 3.1em; font-size: 4em; font-weight: 640; letter-spacing: -0.045em; line-height: 1; }
+.sh-until b { min-width: 6.2em; }
 .sh-card > .go { min-width: 17em; margin-top: 0.3em; }
 .sh-card.sizes { width: min(47em, 100%); gap: 0.8em; }
 .sh-card.sizes p { max-width: 38em; }
@@ -265,6 +268,7 @@
   .co-rooms { grid-auto-rows: 3em; }
   .co-cols { height: 14em; }
   .sh-card { grid-template-columns: minmax(0, 1fr); padding: 1.5em 1em; }
+  .sh-card .hs-chip { padding: 0 0.68em; }
   .sh-temp { gap: 0.6em; }
   .sh-temp b { min-width: 2.7em; font-size: 3.4em; }
 }
