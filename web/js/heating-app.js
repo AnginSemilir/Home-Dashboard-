@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// The Heating screen on its own, for a phone: heating/ on the panel's site. It talks to the same relay as the panel
-// and needs only the relay's address and access key, which come from the panel's code (Settings → Radiators → Use on
+// The Heating screen on its own, for a phone, with Gas and Electricity beside it: heating/ on the panel's site. It
+// talks to the same relay as the panel (which leaves its gas and electricity readings there) and needs only the relay's address and access key, which come from the panel's code (Settings → Radiators → Use on
 // a phone) or are typed in. They stay in this browser.
 
 import { h, svg, describeError } from './util.js';
@@ -8,15 +8,20 @@ import { UI } from './icons.js';
 import { loadSettings, saveSettings } from './config.js';
 import { Radiators, atLeast, readRelayLink } from './radiators.js';
 import { HeatingScreen } from './heating-ui.js';
+import { gasBars } from './energy.js';
+import { drawEnergy, FUEL } from './energy-ui.js';
 
 const KEPT = 'heating.app.v1'; // the last answer, so the app opens with something to show
 const EVERY = 60e3; // look again this often while it's on screen
 
 const settings = loadSettings();
 const relay = new Radiators(settings);
-let state = null, use = null, status = null;
-try { ({ state = null, use = null } = JSON.parse(localStorage.getItem(KEPT) || '{}') || {}); } catch { /* start empty */ }
-const keep = () => { try { localStorage.setItem(KEPT, JSON.stringify({ state, use })); } catch { /* not fatal */ } };
+let state = null, use = null, energy = null, status = null;
+try { ({ state = null, use = null, energy = null } = JSON.parse(localStorage.getItem(KEPT) || '{}') || {}); } catch { /* start empty */ }
+const keep = () => { try { localStorage.setItem(KEPT, JSON.stringify({ state, use, energy })); } catch { /* not fatal */ } };
+/** The panel's readings, and its radiator sizes and prices, so the costs here are the same as there. */
+function takeEnergy(e) { if (!e) return; energy = e; Object.assign(settings.heating, e.heating); }
+if (energy) takeEnergy(energy);
 const take = (r) => { state = { list: r.radiators, at: r.at, boiler: r.boiler, version: r.version }; };
 
 // ---------- Light or dark, as the phone is ----------
@@ -42,13 +47,50 @@ function toast(text, ms = 3500, action = null) {
 // ---------- The screen, with the phone's Back button ----------
 let install = null; // Chrome's offer to put the app on the home screen
 
+const TABS = [['rooms', 'radiator', 'Rooms'], ['costs', 'pound', 'Costs'], ['gas', FUEL.gas.icon, 'Gas'], ['elec', FUEL.elec.icon, 'Electricity']];
+
 class PhoneHeating extends HeatingScreen {
-  /** A room or a sheet is one step in; Back comes out of it rather than closing the app. */
+  constructor(api, tz) {
+    super(api, tz);
+    this.nav = h('nav', { class: 'ha-nav', 'aria-label': 'Screens' });
+    this.sheet.before(this.nav);
+  }
+
+  reset() {
+    super.reset();
+    this.shown = { gas: { view: 'W', back: 0, unit: 'cost', pick: null }, elec: { view: 'D', back: 0, unit: 'cost', pick: null } };
+  }
+
+  /** What each room costs needs the panel's gas readings and radiator sizes, or it would say something else than the panel. */
+  get costing() { return this.full && !!energy; }
+
+  drawHead(now, data) {
+    const title = { costs: 'Heating costs', gas: 'Gas', elec: 'Electricity' }[this.view];
+    if (title) this.head.replaceChildren(h('h1', {}, title)); else super.drawHead(now, data);
+    this.nav.replaceChildren(...TABS.map(([view, ico, label]) => {
+      const on = this.view === view || (view === 'rooms' && this.view === 'room');
+      return h('button', { class: `ha-tab${on ? ' on' : ''}`, type: 'button', 'data-view': view, 'aria-current': on ? 'page' : null, onclick: () => this.go(view) }, svg(UI[ico]), label);
+    }));
+  }
+
+  drawBody(now, data) {
+    const fuel = { gas: 'gas', elec: 'elec' }[this.view];
+    if (!fuel && this.view !== 'costs') return super.drawBody(now, data);
+    if (!energy) return [h('div', { class: 'hs-empty' }, !this.keeps && data ? 'Gas, electricity and costs need the newer relay (version 1.5.0). See docs/radiators.md.' : 'No readings yet. The wall panel sends its gas and electricity readings here every half hour, while it\'s on and signed in to Fuse.')];
+    if (!fuel) return this.drawCosts(now);
+    if (!energy.has[fuel]) return [h('div', { class: 'hs-empty' }, `Your Fuse account has no ${FUEL[fuel].name.toLowerCase()}.`)];
+    const box = getComputedStyle(this.el), fs = parseFloat(box.fontSize) || 16;
+    return drawEnergy({ energy, fuel, at: this.shown[fuel], set: (x) => { Object.assign(this.shown[fuel], x); this.render(); }, width: this.el.clientWidth - parseFloat(box.paddingLeft) - parseFloat(box.paddingRight), fs, now, tz: this.tz });
+  }
+
+  /** A room, another tab or a sheet is one step in (a sheet over a room, two); Back comes out a step rather than closing the app. */
   render() {
     super.render();
-    const deep = this.view !== 'rooms' || !!this.asking, was = history.state?.deep === true;
-    if (deep && !was) history.pushState({ deep: true }, '');
-    else if (!deep && was && !this.leaving) { this.leaving = true; history.back(); }
+    const depth = (this.view !== 'rooms' ? 1 : 0) + (this.asking ? 1 : 0), was = history.state?.depth || 0;
+    if (this.leaving || depth === was) return;
+    if (depth > was) { for (let d = was + 1; d <= depth; d++) history.pushState({ depth: d }, ''); return; }
+    this.leaving = true;
+    history.go(depth - was);
   }
 
   ask(what) { super.ask(what); this.render(); }
@@ -62,8 +104,8 @@ class PhoneHeating extends HeatingScreen {
 
 const screen = new PhoneHeating({
   settings, save: () => saveSettings(settings),
-  alone: true, // no panel behind it, and no costs: those need the panel's gas readings
-  data: () => state, status: () => status, usage: () => use, outside: () => null, gas: () => [],
+  alone: true, // no panel behind it
+  data: () => state, status: () => status, usage: () => use, outside: () => null, gas: () => gasBars(energy),
   async change(who, change) {
     const r = await relay.set(who, change);
     take(r);
@@ -98,6 +140,7 @@ function read() {
       status = { ok: true, at: Date.now() };
       screen.render();
       if (atLeast(state.version, '1.4.0')) use = await relay.usage();
+      if (atLeast(state.version, '1.5.0') && !(Date.now() - (energy?.at ?? 0) < 20 * 60e3)) takeEnergy(await relay.energy());
       keep();
     } catch (e) {
       status = { error: e?.status === 401 ? 'The relay didn\'t accept this phone\'s key. If you changed it, scan the panel\'s code again.' : describeError(e), at: Date.now() };
@@ -147,7 +190,7 @@ async function join({ relay: address, key }) {
   Object.assign(settings.radiators, wanted);
   saveSettings(settings);
   take(r);
-  use = null;
+  use = energy = null;
   status = { ok: true, at: Date.now() };
   shut();
   read();
@@ -158,7 +201,7 @@ function shut() { form.classList.add('hidden'); form.replaceChildren(); screen.o
 function forget() {
   Object.assign(settings.radiators, { relay: '', key: '' });
   saveSettings(settings);
-  state = use = status = null;
+  state = use = energy = status = null;
   localStorage.removeItem(KEPT);
   connect();
 }

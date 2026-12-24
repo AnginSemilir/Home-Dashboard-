@@ -35,7 +35,7 @@ If you press **Send code** again straight away, Fuse says to wait a few minutes.
 
 Your mobile number and the sign-in are stored only on this tablet and go only to Fuse (or to your own relay, below). The sign-in is kept apart from the settings.
 
-**Only one browser at a time.** Fuse ends a sign-in that is used in two places, so **Copy settings** doesn't carry the Fuse sign-in. If you move the panel to another app, sign in again there with a new code.
+**Only one browser at a time.** Fuse ends a sign-in that is used in two places, so **Copy settings** doesn't carry the Fuse sign-in. If you move the panel to another app, sign in again there with a new code. The phone app doesn't sign in to Fuse: it reads a copy the panel leaves with your radiators relay ([radiators.md](radiators.md#on-your-phone)).
 
 ## If Fuse ends the session
 

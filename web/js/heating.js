@@ -65,6 +65,13 @@ export function whenWords(ms, now, tz = DEFAULT_TZ) {
   return `${t} on ${DAY_SHORT[dayOf(ms, tz)]}`;
 }
 
+/** "Thu 7 Jan": the day a room is back in use; with the time if that isn't the start of the day. */
+export function dateWords(ms, tz = DEFAULT_TZ) {
+  if (minuteOf(ms, tz) >= 1435) ms += 5 * 60e3; // a clock a little out: that's midnight
+  const d = `${DAY_SHORT[dayOf(ms, tz)]} ${new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', timeZone: tz }).format(new Date(ms))}`;
+  return minuteOf(ms, tz) < 5 ? d : `${hhmm(ms, tz)} on ${d}`;
+}
+
 /** "42 min", "1 h 20", "3 days": time left on a boost. */
 export function leftText(ms) {
   const m = Math.max(1, Math.ceil(ms / 60e3 - 0.05));
@@ -77,6 +84,7 @@ export function leftText(ms) {
 /** A room's state in a few words: { key, text }. `key` drives how it looks. */
 export function stateOf(r, now, tz = DEFAULT_TZ) {
   if (!r.online) return { key: 'offline', text: 'Offline: check its batteries' };
+  if (r.boost?.away) return { key: 'away', text: `Not in use until ${dateWords(r.boost.until, tz)}` };
   if (r.boost) {
     const left = leftText(r.boost.until - now);
     return r.boost.c <= (r.tempC ?? r.boost.c) ? { key: 'boost', text: `At ${deg(r.boost.c)} for ${left}` } : { key: 'boost', text: `Boost to ${deg(r.boost.c)}, ${left} left` };
@@ -90,8 +98,10 @@ export function stateOf(r, now, tz = DEFAULT_TZ) {
   return { key: 'idle', text: then || `${deg(target)} all week` };
 }
 
-/** What a one-tap boost aims for: 2° above the room or its target, whichever is higher; not above 23°, or 20° in a nursery. */
+/** What a one-tap boost aims for: 2° above the room or its target, whichever is higher; not above 23°, or 20° in a nursery. A room that isn't in use: as warm as it is on a usual day. */
 export function boostTo(r, now, tz = DEFAULT_TZ) {
+  const usual = r.boost?.away ? Math.max(...(r.week?.[dayOf(now, tz)] || []).map((p) => p.c), 19) : null;
+  if (usual) return Math.min(usual, isNursery(r.name) ? NURSERY_MAX : BOOST_MAX_C);
   const base = Math.max(r.tempC ?? 0, r.mode === 'off' ? 0 : targetOf(r, now, tz) ?? 0) || 19;
   return toStep(Math.min(base + 2, isNursery(r.name) ? NURSERY_MAX : BOOST_MAX_C));
 }
@@ -232,11 +242,11 @@ export const stretches = (day) => (day || []).map((p, i) => ({ from: p.at, to: d
 
 /**
  * What a room does today: its schedule (`kind` 'plan', with `past` on what's behind us), with anything that
- * overrules it from now on: a 'boost' until it ends, or 'hold' and 'off' for the rest of the day.
+ * overrules it from now on: a 'boost' (or 'away': not in use) until it ends, or 'hold' and 'off' for the rest of the day.
  */
 export function planToday(r, now, tz = DEFAULT_TZ) {
   const min = minuteOf(now, tz);
-  const over = r.boost ? { from: min, to: Math.min(1440, min + Math.max(5, Math.round((r.boost.until - now) / 60e3))), c: r.boost.c, kind: 'boost' }
+  const over = r.boost ? { from: min, to: Math.min(1440, min + Math.max(5, Math.round((r.boost.until - now) / 60e3))), c: r.boost.c, kind: r.boost.away ? 'away' : 'boost' }
     : r.mode === 'manual' ? { from: min, to: 1440, c: r.targetC, kind: 'hold' }
       : r.mode === 'off' ? { from: min, to: 1440, c: null, kind: 'off' } : null;
   const out = [];

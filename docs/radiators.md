@@ -23,6 +23,7 @@ The research behind this, with sources, is in [research/2026-12-06-ewelink-trvzb
 
 - **Turn the dial** (or tap − and +) for a temporary change. Pick how long it lasts: an hour, two hours, until the schedule's next change, or until you change it. The change is sent about a second after you stop.
 - **Back to schedule** and **Turn off** do what they say. *Off* only stops the room getting very cold (the valve's frost temperature, usually 7°).
+- **Not in use** is for a room nobody will use for days or weeks. Pick a temperature (12° to start with) and the day it's back in use, up to 90 days away. It goes back to its schedule at the start of that day. **Change dates** changes it, and **Back to schedule** ends it early. In the meantime you can still boost the room for an hour or two: it goes low again afterwards. *Boost all* leaves it alone, and so does *Away*, unless the house is away for longer.
 - **To change the schedule, tap a stretch of a day.** Change its temperature or when it starts, or drag its edge. *Add a change* splits it in two, and *Remove* takes it out (a valve holds up to six stretches a day). A change goes to the days that already had the same schedule, such as Monday to Friday. You can pick just that day, or every day. Nothing is sent until you press **Save schedule**, and then **Undo** puts the old one back.
 
 **Costs.** What each room's heating has cost today, over 7 days and this month. See *How the costs are worked out*, below.
@@ -41,9 +42,15 @@ The Heating screen also works on its own, as an app on a phone's home screen. It
 2. Scan it with the phone's camera and open the link. The heating opens, already connected.
 3. Press **Add to home screen** at the bottom, if it's there. Otherwise use the browser's own menu.
 
-It works anywhere with an internet connection. It does everything the panel's screen does except **Costs**, which need the panel's gas readings.
+It works anywhere with an internet connection. Along the bottom are four tabs:
 
-The code holds your access key, so anyone who scans it can control the heating. The key is kept in that phone's browser and sent only to your relay. If a phone is lost, change `ACCESS_KEY` on the relay, then update the panel, your other phones and Claude's connector.
+- **Rooms**: everything the panel's Heating screen does.
+- **Costs**: what each room's heating has cost, the same figures as on the panel.
+- **Gas** and **Electricity**: what each has cost over a day, week, month or year, with a chart in pounds or kWh, and how that compares. Tap a bar for its figures, or the arrows for the days and months before.
+
+The last three need your gas and electricity to come from **Fuse** on the panel. Fuse allows one sign-in and the panel has it, so the panel leaves a copy of its readings with your relay about every half hour, while it's on, and the phone reads them there. The copy has the usage and cost figures and your radiator sizes. It has no name, address, account number or sign-in. Gas is read about once a day, so its newest days are estimates, shown lighter.
+
+The code holds your access key, so anyone who scans it can control the heating and see what you use. The key is kept in that phone's browser and sent only to your relay. If a phone is lost, change `ACCESS_KEY` on the relay, then update the panel, your other phones and Claude's connector.
 
 No panel to hand? Open `heating/` at the panel's address and type the relay's address and key, or paste the relay's setup link into the first box.
 
@@ -113,13 +120,20 @@ Claude gets six tools:
 - **list_radiators**: the temperatures, targets, modes and batteries;
 - **set_radiator_temperature**: a temperature for one radiator or all of them, which puts them on Manual;
 - **set_radiator_mode**: *schedule*, *manual* or *off*;
-- **boost_radiator**: a temperature for a while, for one radiator or all of them, then back by itself (*"warm the spare room until 5"*);
+- **boost_radiator**: a temperature for a while, for one radiator or all of them, then back by itself (*"warm the spare room until 5"*, or *"we won't use the living room for two weeks"*);
 - **get_radiator_schedule**: a valve's weekly schedule, day by day;
 - **set_radiator_schedule**: replace some days of it (*"make the kitchen 21 from 6 to 8 every evening"*). The relay reads the schedule first, leaves the other days alone, and reads it back to check it was kept. The answer shows it before and after.
 
 eWeLink sometimes reports an error (4002) for a change that went through. The relay checks what the radiator is really set to before telling you it failed.
 
 Claude normally asks before it uses a connector's tool, and you can change that in its settings. On Claude's free plan you can add one custom connector.
+
+### Updating the relay
+
+The panel's site updates by itself, but the relay is your own copy. When there's a new version, open [relay/radiators-relay.js](../relay/radiators-relay.js), press **Copy raw file**, and in Cloudflare open the worker → **Edit code**, select everything, paste, then **Deploy**. Its secrets, sign-in and boosts stay. The version is on the line that starts `const VERSION`.
+
+- **1.5.0** adds gas, electricity and costs on the phone, rooms not in use for up to 90 days (before it, 14), and going back to that after a boost.
+- **1.4.0** added boosts, schedules and the heating log.
 
 ## The boiler: let the radiators run it, through your Nest (free)
 

@@ -9,7 +9,7 @@ import { hhmm, startOfDay, dayKey, weekdayShort } from './time.js';
 import { atLeast, toStep, MIN_C } from './radiators.js';
 import {
   DAYS, DAY_NAME, DAY_SHORT, SNAP, NURSERY_MAX, NO_VALVE, SIZES, SIZE_ORDER, roomName, isNursery, heatPct, deg, clock, dayOf, minuteOf, planAt, targetOf,
-  whenWords, leftText, stateOf, boostTo, copyDay, moveStart, setTemp, splitPeriod, removePeriod, changedDays, costs, gasByDay, datesFor, money, hours,
+  whenWords, dateWords, leftText, stateOf, boostTo, copyDay, moveStart, setTemp, splitPeriod, removePeriod, changedDays, costs, gasByDay, datesFor, money, hours,
   stretches, planToday, traceToday, scopesFor, usualScope,
 } from './heating.js';
 
@@ -30,6 +30,7 @@ const rise = (c) => clamp((c - LOW) / (HIGH - LOW), 0.04, 1);
 const DIAL_MIN = 10, DIAL_MAX = 25, DIAL_STEPS = (DIAL_MAX - DIAL_MIN) * 2;
 const SEND_AFTER = 1300; // ms after the dial last moved: turning it makes one change
 const NEEDS = '1.4.0'; // the relay version with boosts, schedules and the heating log
+const KEEPS = '1.5.0'; // the one where a room not in use goes back to that after a boost, for up to 90 days (not 14)
 export const IDLE_CLOSE = 3 * 60e3;
 
 const andList = (names) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);
@@ -40,7 +41,7 @@ export class HeatingScreen {
    * @param {object} api
    *   data(): { list, at, boiler, version } | null; status(); usage(): the relay's heating log | null; gas(): Fuse's daily
    *   bars; outside(): °C | null; settings; save(); change(ids, change): Promise; toast(text, ms, action); closed()
-   *   alone: true when there's no panel behind it (the phone app): no way out, no costs, and foot() gives more buttons
+   *   alone: true when there's no panel behind it (the phone app): no way out, and foot() gives more buttons
    */
   constructor(api, tz) {
     this.api = api;
@@ -75,6 +76,9 @@ export class HeatingScreen {
   get isOpen() { return !this.el.classList.contains('hidden'); }
 
   get full() { return atLeast(this.api.data()?.version, NEEDS); }
+
+  /** Can a room not in use be boosted for an hour without losing that? */
+  get keeps() { return atLeast(this.api.data()?.version, KEEPS); }
 
   get costing() { return this.full && !this.api.alone; }
 
@@ -132,18 +136,30 @@ export class HeatingScreen {
     return this.queue;
   }
 
-  boost(rooms, c, min, { undo = false } = {}) {
+  boost(rooms, c, min, { undo = false, away = false } = {}) {
     const until = Date.now() + min * 60e3;
-    const back = rooms.map((r) => ({ r, mode: r.mode }));
-    return this.send(rooms, { boost: { temperature: c, minutes: min } },
-      (r) => ({ mode: 'manual', targetC: c, manualC: c, boost: { c, until, back: r.boost?.back || r.mode } }),
-      `${rooms.length > 3 ? 'Every room' : andList(rooms.map((r) => r.name))}: ${deg(c)} for ${minutesWords(min)}`,
-      undo && back.length ? { label: 'Undo', fn: () => this.endBoost(rooms) } : null);
+    // What a room not in use goes back to once this ends.
+    const then = (b) => { const t = !this.keeps || away ? null : b?.away ? { c: b.c, until: b.until } : b?.then; return t?.until > until ? t : null; };
+    return this.send(rooms, { boost: { temperature: c, minutes: min, ...(away || min >= 1440 ? { away } : {}) } },
+      (r) => ({ mode: 'manual', targetC: c, manualC: c, boost: { c, until, back: r.boost?.back || r.mode, away, then: then(r.boost) } }),
+      away ? `${andList(rooms.map((r) => r.name))}: ${deg(c)} until ${dateWords(until, this.tz)}` : `${rooms.length > 3 ? 'Every room' : andList(rooms.map((r) => r.name))}: ${deg(c)} for ${minutesWords(min)}`,
+      undo && rooms.length ? { label: 'Undo', fn: () => this.endBoost(rooms.map((r) => this.room(r.id) || r)) } : null);
   }
 
   endBoost(rooms) {
-    return this.send(rooms, { boost: null }, (r) => ({ boost: null, mode: r.boost?.back || 'schedule' }), `${andList(rooms.map((r) => r.name))}: boost stopped`);
+    const [r] = rooms, names = andList(rooms.map((x) => x.name));
+    return this.send(rooms, { boost: null },
+      (x) => (x.boost?.then ? { mode: 'manual', targetC: x.boost.then.c, manualC: x.boost.then.c, boost: { ...x.boost.then, back: x.boost.back, away: true, then: null } } : { boost: null, mode: x.boost?.back || 'schedule' }),
+      rooms.length === 1 && r.boost?.then ? `${names}: back to ${deg(r.boost.then.c)} until ${dateWords(r.boost.then.until, this.tz)}` : rooms.length === 1 && r.boost?.away ? `${names}: in use again` : `${names}: boost stopped`);
   }
+
+  /** Leave a room at a low temperature until the start of a day. */
+  unuse(r, c, days) {
+    const min = Math.ceil((startOfDay(Date.now(), this.tz, days) - Date.now()) / 60e3);
+    return this.boost([r], c, clamp(min, 5, this.mostDays * 1440), { away: true });
+  }
+
+  get mostDays() { return this.keeps ? 90 : 14; }
 
   setMode(rooms, mode) {
     return this.send(rooms, { mode }, { mode, boost: null },
@@ -164,10 +180,12 @@ export class HeatingScreen {
     this.note.replaceChildren(why || '');
     const top = this.body.scrollTop;
     this.body.className = `hs-body v-${this.view}`;
-    this.body.replaceChildren(...(this.view === 'room' ? this.drawRoom(now) : this.view === 'costs' ? this.drawCosts(now) : this.drawRooms(now, data)));
+    this.body.replaceChildren(...this.drawBody(now, data));
     this.body.scrollTop = top;
     this.drawSheet(now);
   }
+
+  drawBody(now, data) { return this.view === 'room' ? this.drawRoom(now) : this.view === 'costs' ? this.drawCosts(now) : this.drawRooms(now, data); }
 
   drawHead(now, data) {
     const inRoom = this.view === 'room';
@@ -179,7 +197,7 @@ export class HeatingScreen {
     this.head.replaceChildren(back, h('h1', {}, inRoom ? this.room().name : 'Heating'), boiler,
       out != null ? h('div', { class: 'hs-out' }, `${Math.round(out)}° outside`) : '',
       ...(inRoom || !this.full ? [] : [
-        this.costing ? h('div', { class: 'hs-segs', role: 'group', 'aria-label': 'Show' }, tab('rooms', 'Rooms'), tab('costs', 'Costs')) : '',
+        this.costing && !this.api.alone ? h('div', { class: 'hs-segs', role: 'group', 'aria-label': 'Show' }, tab('rooms', 'Rooms'), tab('costs', 'Costs')) : '',
         h('button', { class: 'hs-btn', type: 'button', onclick: () => this.ask({ kind: 'boost', c: 21, min: 60 }) }, icon('flame'), 'Boost all'),
         h('button', { class: 'hs-btn', type: 'button', onclick: () => this.ask({ kind: 'away', c: 14, min: 2880 }) }, icon('away'), 'Away'),
       ]));
@@ -210,10 +228,11 @@ export class HeatingScreen {
     const min = minuteOf(now, this.tz);
     const axis = h('div', { class: 'hr-axis', 'aria-hidden': 'true' }, h('div', { class: 'hr-hours' },
       ...[0, 3, 6, 9, 12, 15, 18, 21, 24].filter((x) => Math.abs(x * 60 - min) > 85).map((x) => h('span', { style: { left: pct(x / 24) } }, clock(x * 60).replace(/^00:00$/, x ? '24:00' : '00:00'))),
-      h('b', { style: { left: pct(min / 1440) } }, hhmm(now, this.tz))), ...(this.full ? [h('span', {}, c ? 'Today' : ''), h('span', {}, 'Boost to')] : []));
-    const off = rooms.filter((r) => r.online && (r.boost || r.mode === 'manual'));
+      h('b', { style: { left: pct(min / 1440) } }, hhmm(now, this.tz))), ...(this.full ? [h('span', {}, c && !this.api.alone ? 'Today' : ''), h('span', {}, 'Boost to')] : []));
+    // Rooms not in use stay that way.
+    const off = rooms.filter((r) => r.online && (r.boost ? !r.boost.away && !r.boost.then : r.mode === 'manual'));
     return [
-      h('div', { class: `hr-list${this.api.alone ? ' no-cost' : ''}` }, axis, ...rooms.map((r) => this.drawRow(r, now, c?.rooms[r.id]))),
+      h('div', { class: `hr-list${this.api.alone ? ' no-cost' : ''}` }, axis, ...rooms.map((r) => this.drawRow(r, now, this.api.alone ? null : c?.rooms[r.id]))),
       h('footer', { class: 'hr-foot' },
         this.full ? h('div', { class: 'hr-key' },
           h('span', {}, h('i', { class: 'k-plan' }), 'planned'), h('span', {}, h('i', { class: 'k-real' }), 'measured'), h('span', {}, h('i', { class: 'k-heat' }), 'radiator on')) : h('span'),
@@ -227,7 +246,7 @@ export class HeatingScreen {
     const up = boostTo(r, now, this.tz);
     const low = r.battery != null && r.battery <= 20;
     const button = !this.full ? h('span')
-      : r.boost ? h('button', { class: 'hr-boost on', type: 'button', 'aria-label': `Stop the boost in ${r.name}`, disabled: !r.online, onclick: () => this.endBoost([r]) }, icon('close'), 'Stop')
+      : r.boost && !(r.boost.away && this.keeps) ? h('button', { class: `hr-boost${r.boost.away ? '' : ' on'}`, type: 'button', 'aria-label': r.boost.away ? `Use ${r.name} again now` : `Stop the boost in ${r.name}`, disabled: !r.online, onclick: () => this.endBoost([r]) }, icon('close'), r.boost.away ? 'End' : 'Stop')
         : h('button', { class: 'hr-boost', type: 'button', 'aria-label': `Boost ${r.name} to ${deg(up)} for ${minutesWords(this.boostMin)}`, disabled: !r.online || up <= (r.tempC ?? 0), onclick: () => this.boost([r], up, this.boostMin, { undo: true }) }, icon('flame'), deg(up));
     const row = h('div', { class: `hr-row s-${state.key}${r.busy ? ' busy' : ''}`, 'data-id': r.id },
       h('button', { class: 'hr-id', type: 'button', 'aria-label': `${r.name}: ${deg(r.tempC)} now. ${state.text}` },
@@ -247,11 +266,11 @@ export class HeatingScreen {
   drawDay(r, now) {
     const el = h('div', { class: 'day today' });
     const min = minuteOf(now, this.tz);
-    const plan = planToday(r, now, this.tz);
+    const plan = planToday(r, now, this.tz), least = this.el.clientWidth > 800 ? 75 : 165; // minutes with room for a number
     plan.forEach((s, i) => {
       const before = plan[i - 1];
       const joined = before && before.kind === s.kind && before.c === s.c && before.to === s.from;
-      const wide = s.to - s.from >= 75, said = joined && before.to - before.from >= 75;
+      const wide = s.to - s.from >= least, said = joined && before.to - before.from >= least;
       el.append(this.block(s, `${s.kind}${s.past ? ' past' : ''}${joined ? ' joined' : ''}`, !wide || said ? '' : s.kind === 'off' ? 'Off' : deg(s.c)));
     });
     if (!plan.length) el.append(h('span', { class: 'day-none' }, this.full && !r.week ? 'Its schedule is only in the eWeLink app' : ''));
@@ -284,6 +303,7 @@ export class HeatingScreen {
   keepNow(r, now) {
     if (!this.full) return 'hold';
     if (this.keep) return this.keep;
+    if (r.boost?.away && this.keeps) return 60;
     if (r.boost) return 'left';
     if (r.mode === 'manual') return 'hold';
     const next = planAt(r.week, now, this.tz)?.next;
@@ -349,16 +369,17 @@ export class HeatingScreen {
     const step = (by, label) => h('button', { class: `dial-step${by > 0 ? ' more' : ''}`, type: 'button', 'aria-label': `${r.name} ${label}`, disabled: !usable, onclick: () => this.turn(r.id, this.stepped(r, by, now)) });
 
     const chip = (key, label) => h('button', { class: `hs-chip${keep === key ? ' on' : ''}`, type: 'button', 'aria-pressed': String(keep === key), disabled: !usable, onclick: () => this.keepFor(r, key) }, label);
-    const chips = this.full ? h('div', { class: 'keep' }, h('div', { class: 'keep-label' }, r.boost && !turning ? 'Keep this temperature for' : 'When you turn it, keep that for'),
+    const chips = this.full ? h('div', { class: 'keep' }, h('div', { class: 'keep-label' }, r.boost && !r.boost.away && !turning ? 'Keep this temperature for' : 'When you turn it, keep that for'),
       h('div', { class: 'keep-chips' }, chip(60, '1 hour'), chip(120, '2 hours'),
-        next && next.at - now < 24 * 3600e3 && next.at - now > 10 * 60e3 ? chip('next', `Until ${hhmm(next.at, this.tz)}`) : chip(240, '4 hours'), chip('hold', 'Until changed'))) : null;
+        !r.boost?.away && !r.boost?.then && next && next.at - now < 24 * 3600e3 && next.at - now > 10 * 60e3 ? chip('next', `Until ${hhmm(next.at, this.tz)}`) : chip(240, '4 hours'), chip('hold', 'Until changed'))) : null;
     const mode = (m, ico, label) => h('button', { class: `hs-btn wide${r.mode === m && !turning ? ' on' : ''}`, type: 'button', 'aria-pressed': String(r.mode === m && !turning), disabled: !usable, onclick: () => { this.drop(); if (r.mode !== m || r.boost) this.setMode([r], m); else this.render(); } }, icon(ico), label);
     const cost = this.costing ? [this.cost('today', now), this.cost('week', now)] : null;
     return h('section', { class: `rm-now${r.busy ? ' busy' : ''}` },
       h('div', { class: 'dial' }, face, h('div', { class: 'dial-mid' }, big, under), step(-0.5, 'cooler'), step(0.5, 'warmer')),
       h('p', { class: 'rm-says' }, this.says(r, now, target, turning, keep)),
       chips,
-      h('div', { class: 'rm-modes' }, mode('schedule', 'clock', r.mode === 'schedule' && !turning ? 'On schedule' : 'Back to schedule'), mode('off', 'power', r.mode === 'off' ? 'Off' : 'Turn off')),
+      h('div', { class: 'rm-modes' }, mode('schedule', 'clock', r.mode === 'schedule' && !turning ? 'On schedule' : 'Back to schedule'), mode('off', 'power', r.mode === 'off' ? 'Off' : 'Turn off'),
+        this.full ? h('button', { class: `hs-btn wide${r.boost?.away && !turning ? ' on' : ''}`, type: 'button', disabled: !usable, onclick: () => this.askUnused(r) }, icon('away'), r.boost?.away || r.boost?.then ? 'Change dates' : 'Not in use') : null),
       cost && cost[1].days ? h('p', { class: 'rm-cost' }, `About ${money(cost[0].rooms[r.id]?.pence ?? 0)} today${cost[1].days > 1 ? ` and ${money(cost[1].rooms[r.id]?.pence ?? 0)} over ${cost[1].days} days` : ''}`) : null);
   }
 
@@ -367,9 +388,13 @@ export class HeatingScreen {
     const baby = isNursery(r.name) && target > NURSERY_MAX && r.mode !== 'off' ? ' A baby\'s room is best between 16° and 20°.' : '';
     if (!r.online) return 'Offline: eWeLink can\'t reach this valve. Check its batteries.';
     const next = planAt(r.week, now, this.tz)?.next;
+    const rest = r.boost?.away && this.keeps ? r.boost : r.boost?.then;
+    const unused = rest ? `${deg(rest.c)} until ${dateWords(rest.until, this.tz)}` : '';
     if (turning) {
-      return `${deg(target)} ${keep === 'hold' ? 'until you change it' : keep === 'next' ? `until ${hhmm(next.at, this.tz)}` : keep === 'left' ? `for the ${leftText(r.boost.until - now)} left` : `for ${minutesWords(keep)}`}${keep === 'hold' ? '' : ', then back to its schedule'}.${baby}`;
+      return `${deg(target)} ${keep === 'hold' ? 'until you change it' : keep === 'next' ? `until ${hhmm(next.at, this.tz)}` : keep === 'left' ? `for the ${leftText(r.boost.until - now)} left` : `for ${minutesWords(keep)}`}${keep === 'hold' ? '' : unused ? `, then back to ${unused}` : ', then back to its schedule'}.${baby}`;
     }
+    if (r.boost?.away) return `Not in use: ${deg(r.boost.c)} until ${dateWords(r.boost.until, this.tz)}, then ${{ schedule: 'back to its schedule', off: 'off' }[r.boost.back] || 'back to what it was'}.`;
+    if (r.boost && unused) return `${deg(r.boost.c)} for another ${leftText(r.boost.until - now)}, then back to ${unused}.${baby}`;
     if (r.boost) return `${deg(r.boost.c)} for another ${leftText(r.boost.until - now)}, then ${{ schedule: 'back to its schedule', off: 'off again' }[r.boost.back] || 'back to what it was'}.${baby}`;
     if (r.mode === 'off') return 'Off. It only opens to keep the room from freezing.';
     if (r.mode === 'manual') return `Held at ${deg(r.targetC)} until you change it.${baby}`;
@@ -406,7 +431,7 @@ export class HeatingScreen {
     this.keep = key;
     // A temperature is being turned to, or already held or boosted: that is what the new time is for.
     if (this.dial?.id === r.id) return this.turn(r.id, this.dial.c);
-    if (r.boost || r.mode === 'manual') return this.apply(r, r.boost?.c ?? r.targetC);
+    if (r.boost ? !r.boost.away : r.mode === 'manual') return this.apply(r, r.boost?.c ?? r.targetC);
     this.render();
   }
 
@@ -421,7 +446,7 @@ export class HeatingScreen {
     const next = planAt(r.week, now, this.tz)?.next;
     const min = keep === 'next' && next ? (next.at - now) / 60e3 : keep === 'left' && r.boost ? (r.boost.until - now) / 60e3 : Number(keep) || 60;
     this.keep = null;
-    return this.boost([r], c, clamp(Math.round(min), 5, 20160));
+    return this.boost([r], c, clamp(Math.round(min), 5, this.mostDays * 1440), { away: keep === 'left' && !!r.boost?.away });
   }
 
   // ---------- A room's week ----------
@@ -581,7 +606,7 @@ export class HeatingScreen {
       h('p', {}, c.calibrated
         ? `Estimates: each room's share is how long its radiator was on, times its size. ${c.metered ? `${c.metered === c.days ? (c.days === 1 ? 'The day adds' : 'The days add') : `${c.metered} of the ${c.days} days add`} up to your gas meter` : 'The total is based on your recent gas meter readings'}, less ${set1(this.api.settings.heating.baseKwh)} kWh a day for hot water and cooking.`
         : `Estimates, from how long each radiator was on and its size, at ${set1(c.priceP)}p a kWh. They're matched to your gas meter once there's a full day of readings.`),
-      h('button', { class: 'hs-btn', type: 'button', onclick: () => this.ask({ kind: 'sizes' }) }, icon('gear'), 'Radiator sizes'));
+      this.api.alone ? '' : h('button', { class: 'hs-btn', type: 'button', onclick: () => this.ask({ kind: 'sizes' }) }, icon('gear'), 'Radiator sizes'));
     return [h('div', { class: 'co-main' }, head, table), h('div', { class: 'co-side' }, days, how)];
   }
 
@@ -595,9 +620,13 @@ export class HeatingScreen {
     const set = (x) => { this.asking = { ...a, ...x }; this.drawSheet(now); };
     const close = h('button', { class: 'sh-close', type: 'button', 'aria-label': 'Close', onclick: () => this.ask(null) }, icon('close'));
     if (a.kind === 'sizes') { this.sheet.replaceChildren(this.drawSizes(close)); return; }
-    const rooms = this.rooms().filter((r) => r.online);
-    const babies = rooms.filter((r) => isNursery(r.name));
+    if (a.kind === 'unused') { this.sheet.replaceChildren(this.drawUnused(a, set, close, now)); return; }
+    const online = this.rooms().filter((r) => r.online);
     const away = a.kind === 'away';
+    // A room that isn't in use is left as it is, unless the house is away for longer.
+    const unused = online.filter((r) => r.boost?.away && !(away && r.boost.until < now + a.min * 60e3)), rooms = online.filter((r) => !unused.includes(r));
+    const babies = rooms.filter((r) => isNursery(r.name));
+    const but = unused.length ? ` ${andList(unused.map((r) => r.name))} ${unused.length > 1 ? 'aren\'t in use, so they stay as they are' : `isn't in use, so it stays at ${deg(unused[0].boost.c)}`}.` : '';
     const morning = startOfDay(now, this.tz, 1) + 6 * 3600e3;
     const times = away ? [[240, '4 hours'], [Math.round((morning - now) / 60e3), 'Until 06:00'], [1440, '1 day'], [2880, '2 days'], [10080, '1 week']] : [[30, '30 min'], [60, '1 hour'], [120, '2 hours'], [180, '3 hours']];
     const lo = away ? 8 : 16, hi = away ? 18 : 23;
@@ -611,12 +640,39 @@ export class HeatingScreen {
     };
     this.sheet.replaceChildren(h('div', { class: 'sh-card', role: 'dialog', 'aria-label': away ? 'Away' : 'Boost all' }, close,
       h('h2', {}, away ? 'Turn the house down' : 'Boost every room'),
-      h('p', {}, away ? 'Every room holds this temperature, then goes back to its schedule by itself.' : `Every room warms to this, then goes back to its schedule.${babies.length && a.c > NURSERY_MAX ? ` ${andList(babies.map((r) => r.name))} stops at ${NURSERY_MAX}°.` : ''}`),
-      h('div', { class: `sh-temp ${heat(a.c)}` },
-        h('button', { class: 'dial-step', type: 'button', 'aria-label': 'Cooler', disabled: a.c <= lo, onclick: () => set({ c: a.c - 0.5 }) }), h('b', {}, deg(a.c)),
-        h('button', { class: 'dial-step more', type: 'button', 'aria-label': 'Warmer', disabled: a.c >= hi, onclick: () => set({ c: a.c + 0.5 }) })),
+      h('p', {}, `${away ? 'Every room holds this temperature, then goes back to its schedule by itself.' : `Every room warms to this, then goes back to its schedule.${babies.length && a.c > NURSERY_MAX ? ` ${andList(babies.map((r) => r.name))} stops at ${NURSERY_MAX}°.` : ''}`}${but}`),
+      this.drawTemp(a.c, lo, hi, set),
       h('div', { class: 'keep-chips' }, ...times.map(([m, label]) => h('button', { class: `hs-chip${a.min === m ? ' on' : ''}`, type: 'button', 'aria-pressed': String(a.min === m), onclick: () => set({ min: m }) }, label))),
       h('button', { class: 'hs-btn go', type: 'button', disabled: !rooms.length, onclick: go }, `${away ? 'Hold' : 'Boost to'} ${deg(a.c)} until ${whenWords(until, now, this.tz)}`)));
+  }
+
+  drawTemp(c, lo, hi, set) {
+    return h('div', { class: `sh-temp ${heat(c)}` },
+      h('button', { class: 'dial-step', type: 'button', 'aria-label': 'Cooler', disabled: c <= lo, onclick: () => set({ c: c - 0.5 }) }), h('b', {}, deg(c)),
+      h('button', { class: 'dial-step more', type: 'button', 'aria-label': 'Warmer', disabled: c >= hi, onclick: () => set({ c: c + 0.5 }) }));
+  }
+
+  /** One room that won't be used for a while. Opened again, it starts from what was chosen. */
+  askUnused(r) {
+    this.drop();
+    const b = r.boost?.away ? r.boost : r.boost?.then, now = Date.now();
+    const days = b ? Math.max(1, Math.round((startOfDay(b.until, this.tz) - startOfDay(now, this.tz)) / 864e5)) : 7;
+    this.ask({ kind: 'unused', id: r.id, c: b ? clamp(b.c, 8, 18) : 12, days: Math.min(days, this.mostDays) });
+  }
+
+  drawUnused(a, set, close, now) {
+    const r = this.room(a.id), most = this.mostDays;
+    const until = startOfDay(now, this.tz, a.days);
+    const chips = [[3, '3 days'], [7, '1 week'], [14, '2 weeks'], [28, '4 weeks']].filter(([d]) => d <= most);
+    return h('div', { class: 'sh-card', role: 'dialog', 'aria-label': `${r.name} not in use` }, close,
+      h('h2', {}, `${r.name} isn't in use`),
+      h('p', {}, 'It holds this temperature, then goes back to its schedule by itself.'),
+      this.drawTemp(a.c, 8, 18, set),
+      h('div', { class: 'ed-step sh-until', role: 'group', 'aria-label': 'Back in use on' }, h('span', { class: 'ed-what' }, 'Until'),
+        h('button', { type: 'button', 'aria-label': 'A day earlier', disabled: a.days <= 1, onclick: () => set({ days: a.days - 1 }) }), h('b', {}, dateWords(until, this.tz)),
+        h('button', { type: 'button', class: 'more', 'aria-label': 'A day later', disabled: a.days >= most, onclick: () => set({ days: a.days + 1 }) })),
+      h('div', { class: 'keep-chips' }, ...chips.map(([d, label]) => h('button', { class: `hs-chip${a.days === d ? ' on' : ''}`, type: 'button', 'aria-pressed': String(a.days === d), onclick: () => set({ days: d }) }, label))),
+      h('button', { class: 'hs-btn go', type: 'button', disabled: !r.online, onclick: () => { this.ask(null); this.unuse(r, a.c, a.days); } }, `Keep at ${deg(a.c)} until ${dateWords(until, this.tz)}`));
   }
 
   drawSizes(close) {

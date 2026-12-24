@@ -33,6 +33,7 @@ export const UI = {
   bolt: S('<path d="M13 2.5L4.5 13.5H11l-1 8 8.5-11H12z" fill="currentColor"/>'),
   pound: S('<path d="M16.5 6.5A4 4 0 0 0 9 8.5v9.5M6 12.5h7M6 18.5h12"/>'),
   thermo: S('<path d="M14 14.8V5a2 2 0 0 0-4 0v9.8a4 4 0 1 0 4 0z"/>'),
+  radiator: S('<path d="M5 6v12M9.7 6v12M14.3 6v12M19 6v12M3.5 9h17M3.5 15h17"/>'),
   flame: S('<path d="M12 22a6 6 0 0 0 6-6c0-3.5-3-6-3.5-9.5C12 8 10.5 10 10 11.5 9.2 10.6 9 9.5 9 8.5 7 10.4 6 12.8 6 16a6 6 0 0 0 6 6z" fill="currentColor"/>'),
   car: S('<path d="M5 16.5V12l2-5h10l2 5v4.5M5 16.5h14M5 16.5v2M19 16.5v2"/><circle cx="8" cy="13.8" r=".8" fill="currentColor"/><circle cx="16" cy="13.8" r=".8" fill="currentColor"/>'),
   plus: S('<path d="M12 5v14M5 12h14"/>'),

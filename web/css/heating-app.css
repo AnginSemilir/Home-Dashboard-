@@ -1,15 +1,52 @@
 /* The Heating screen on its own, on a phone (heating/index.html). The look is bold.css, and heating.css has the narrow
-   layout; this is only what's different without a panel round it. */
+   layout; this is only what's different without a panel round it: the tabs, and the Gas and Electricity screens. */
 
 :root { --fs: 16px; }
 body { overflow: hidden; overscroll-behavior: contain; }
-.heat-screen { padding: max(0.6em, env(safe-area-inset-top)) max(1em, env(safe-area-inset-right)) env(safe-area-inset-bottom) max(1em, env(safe-area-inset-left)); }
+.heat-screen { grid-template-rows: auto auto minmax(0, 1fr) auto; padding: max(0.6em, env(safe-area-inset-top)) max(1em, env(safe-area-inset-right)) env(safe-area-inset-bottom) max(1em, env(safe-area-inset-left)); }
 .hs-body { padding-bottom: 1.4em; }
 .hs-head { padding-bottom: 0.55em; }
 .hr-list.no-cost .hr-row { grid-template-columns: minmax(0, 1fr) 6.2em; }
 .hr-list.no-cost .hr-cost { display: none; }
 .hr-foot { margin-top: 0.4em; row-gap: 0.9em; }
+.co-name { white-space: normal; line-height: 1.2; }
 .ha-link { min-height: 44px; padding: 0 0.4em; color: var(--muted); text-decoration: underline; text-underline-offset: 0.25em; }
+
+/* ---------- The tabs along the bottom ---------- */
+.ha-nav { grid-row: 4; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 0 -1em; border-top: 1px solid var(--line); }
+.ha-tab { display: grid; justify-items: center; align-content: center; gap: 0.2em; min-height: 58px; color: var(--muted); font-size: 0.8em; font-weight: 600; }
+.ha-tab svg { width: 1.8em; height: 1.8em; }
+.ha-tab.on { color: var(--text); }
+.ha-tab.on svg { stroke-width: 2.25; }
+.ha-tab.on[data-view="gas"] svg { color: var(--gas); }
+.ha-tab.on[data-view="elec"] svg { color: var(--elec); }
+.ha-tab.on[data-view="rooms"] svg { color: var(--h-hot); }
+
+/* ---------- Gas and Electricity ---------- */
+.en-segs { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); }
+.en-segs .hs-seg { padding: 0; min-height: 40px; text-align: center; }
+.en-when { display: flex; align-items: center; justify-content: space-between; margin: 0.7em -0.6em 0; }
+.en-when h2 { margin: 0; font-size: 1.15em; font-weight: 650; }
+.en-step { width: 48px; height: 48px; display: grid; place-items: center; border-radius: 50%; }
+.en-step svg { width: 1.6em; height: 1.6em; }
+.en-step:last-child svg { transform: scaleX(-1); }
+.en-step:not(:disabled):active { background: var(--card-2); }
+.en-sum { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+.en-big { display: block; font-size: 3.7em; font-weight: 660; letter-spacing: -0.045em; line-height: 1; font-variant-numeric: tabular-nums; }
+.en-sum p { flex-basis: 100%; margin: 0.45em 0 0; color: var(--muted); }
+.en-sum .hs-seg { padding: 0 0.85em; }
+.en-chart { margin-top: 0.9em; }
+.en-chart svg { font-size: max(11px, 0.78em); }
+.en-chart.has-sel .ch-bar:not(.on) { opacity: 0.4; }
+.en-chart svg { display: block; width: 100%; height: auto; font-family: inherit; touch-action: pan-y; }
+.en-read { min-height: 1.5em; margin: 0.6em 0 0; color: var(--muted); text-align: center; }
+.en-read b { color: var(--text); }
+.en-facts { margin: 1em 0 0; border-bottom: 1px solid var(--line); }
+.en-row { display: flex; align-items: center; justify-content: space-between; gap: 1em; min-height: 3em; border-top: 1px solid var(--line); }
+.en-row dd { margin: 0; display: flex; align-items: baseline; gap: 0.9em; color: var(--muted); font-variant-numeric: tabular-nums; }
+.en-row dd b { min-width: 4.2em; color: var(--text); font-weight: 660; text-align: right; }
+.en-from { margin: 1em 0 0; color: var(--muted); font-size: 0.9em; line-height: 1.45; }
+.en-from.old { color: var(--text); font-weight: 550; }
 
 .ha-connect { position: fixed; inset: 0; display: grid; place-items: center; overflow-y: auto; padding: 1.5em; font-size: var(--fs); line-height: 1.45; }
 .ha-connect form { width: min(26em, 100%); display: grid; gap: 1.1em; }
@@ -23,6 +60,9 @@ body { overflow: hidden; overscroll-behavior: contain; }
 .ha-buttons { display: flex; flex-wrap: wrap; align-items: center; gap: 0.6em; }
 .ha-connect .hs-btn { min-height: 48px; padding: 0 1.4em; }
 .ha-connect .hs-btn:disabled { opacity: 0.5; }
+
+/* Messages clear the tabs. */
+@media (max-width: 800px) { .heat-screen:not(.hidden) ~ .toast { bottom: calc(70px + env(safe-area-inset-bottom)); } }
 
 /* Turned on its side, or a computer: the wide layout, at a size that fits. */
 @media (min-width: 801px) { :root { --fs: clamp(11px, 1.875vh, 16px); } .hr-list.no-cost .hr-axis, .hr-list.no-cost .hr-row { grid-template-columns: 17.6em minmax(0, 1fr) 6.2em; } .hr-list.no-cost .hr-axis > span:not(:last-child) { display: none; } }

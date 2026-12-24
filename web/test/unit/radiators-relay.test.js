@@ -888,7 +888,7 @@ test('a boost that can\'t be ended yet is tried again; one that wasn\'t taken is
   answers['/v2/device/thing/status'] = take;
   await relay.scheduled({}, env);
   assert.deepEqual(boostsKept(), []);
-  for (const boost of [{ temperature: 22, minutes: 1 }, { temperature: 22 }, { temperature: 50, minutes: 60 }, { minutes: 60 }, { temperature: 20, minutes: 99999 }]) {
+  for (const boost of [{ temperature: 22, minutes: 1 }, { temperature: 22 }, { temperature: 50, minutes: 60 }, { minutes: 60 }, { temperature: 20, minutes: 200000 }]) {
     assert.equal((await post({ radiator: 'a4c138trv1', boost })).status, 400, JSON.stringify(boost));
   }
 });
@@ -999,4 +999,90 @@ test('one reading of the valves per run of the trigger, boosts or not', async ()
   sent.length = 0;
   await relay.scheduled({}, env);
   assert.equal(toEwelink().filter((c) => c.url.pathname === '/v2/device/thing').length, 1);
+});
+
+test('a room not in use: a shorter boost goes back to it, stopping that goes back to it too, and it ends on its own', async () => {
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  fakeValves();
+  const id = 'a4c138trv2', kitchen = async (res) => (await res.json()).radiators.find((x) => x.id === id);
+  let k = await kitchen(await post({ radiator: id, boost: { temperature: 12, minutes: 14 * 1440 } }));
+  assert.deepEqual([k.targetC, k.boost.away, k.boost.back, k.boost.then], [12, true, 'schedule', undefined]);
+  assert.match((await callTool('list_radiators', {})).content[0].text, /Kitchen radiator: .*not in use, for 14 days more, then back on its schedule/);
+
+  k = await kitchen(await post({ radiator: id, boost: { temperature: 21, minutes: 60 } }));
+  assert.deepEqual([k.targetC, k.boost.away, k.boost.back, k.boost.then.c], [21, false, 'schedule', 12]);
+  assert.ok(k.boost.then.leftMs > 13.9 * DAY);
+  assert.match((await callTool('list_radiators', {})).content[0].text, /for 60 minutes more, then 12°C while it isn't in use/);
+  // Time's up: 12° again, not the schedule.
+  await timeUp(id);
+  await relay.scheduled({}, env);
+  assert.deepEqual(posted().at(-1), { type: 1, id, params: { workMode: '0', manTargetTemp: 120 } });
+  let b = await kv.get(`boost:${id}`, 'json');
+  assert.deepEqual([b.c, b.away, b.back.mode, b.under], [12, true, 'schedule', undefined]);
+  assert.ok(b.until > Date.now() + 13.9 * DAY);
+
+  // Boosted twice, then stopped by hand: back to 12°. Stopped again: back on its schedule.
+  await post({ radiator: id, boost: { temperature: 21, minutes: 60 } });
+  await post({ radiator: id, boost: { temperature: 22, minutes: 30 } });
+  k = await kitchen(await post({ radiator: id, boost: null }));
+  assert.deepEqual([k.targetC, k.boost.away], [12, true]);
+  k = await kitchen(await post({ radiator: id, boost: null }));
+  assert.deepEqual([k.mode, k.boost], ['schedule', undefined]);
+  assert.deepEqual(boostsKept(), []);
+
+  // A boost that outlasts it doesn't go back to it; a few hours can be said to be "not in use".
+  await post({ radiator: id, boost: { temperature: 12, minutes: 60, away: true } });
+  k = await kitchen(await post({ radiator: id, boost: { temperature: 21, minutes: 120 } }));
+  assert.deepEqual([k.boost.away, k.boost.then], [false, undefined]);
+});
+
+test('going back to a room not in use that can\'t be done yet is tried again', async () => {
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  fakeValves();
+  const id = 'a4c138trv2';
+  await post({ radiator: id, boost: { temperature: 12, minutes: 14 * 1440 } });
+  await post({ radiator: id, boost: { temperature: 21, minutes: 60 } });
+  await timeUp(id);
+  const take = answers['/v2/device/thing/status'];
+  answers['/v2/device/thing/status'] = () => ({ error: 30022, msg: 'offline', data: {} });
+  await relay.scheduled({}, env);
+  assert.equal((await kv.get(`boost:${id}`, 'json')).c, 21, 'still the boost, still due');
+  answers['/v2/device/thing/status'] = take;
+  await relay.scheduled({}, env);
+  assert.equal(posted().at(-1).params.manTargetTemp, 120);
+  assert.equal((await kv.get(`boost:${id}`, 'json')).away, true);
+});
+
+test('gas and electricity readings: left by the panel, read by the phone, behind the key, and only so big', async () => {
+  const at = (opts, key) => (key ? relay.fetch(new Request(`${RELAY}/radiators/energy`, { ...opts, headers: { Origin: 'https://anginsemilir.github.io', 'X-Access-Key': key } }), env) : ask('/radiators/energy', opts));
+  assert.deepEqual(await (await at()).json(), { agoMs: null, data: null });
+  const readings = { v: 1, months: { 'M:2026-12': { gas: [{ start: 1, kwh: 2 }] } } };
+  let res = await at({ method: 'POST', body: JSON.stringify(readings) });
+  assert.deepEqual([res.status, await res.json()], [200, { ok: true }]);
+  const got = await (await at()).json();
+  assert.deepEqual(got.data, readings);
+  assert.ok(got.agoMs >= 0 && got.agoMs < 5000);
+  assert.equal((await at({}, 'wrong')).status, 401);
+  assert.equal((await at({ method: 'POST', body: '{}' }, 'wrong')).status, 401);
+  for (const [body, status] of [['nope', 400], ['[1]', 400], ['null', 400], [JSON.stringify({ x: 'y'.repeat(70000) }), 413]]) assert.equal((await at({ method: 'POST', body })).status, status);
+  assert.deepEqual((await (await at()).json()).data, readings, 'a refused one changes nothing');
+});
+
+test('the whole house down for days isn\'t "not in use": a room that is goes back to that afterwards; old boosts still count', async () => {
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  fakeValves();
+  const id = 'a4c138trv2', all = async (res) => (await res.json()).radiators.filter((x) => x.boost);
+  await post({ radiator: id, boost: { temperature: 12, minutes: 14 * 1440 } });
+  const list = await all(await post({ radiator: 'all', boost: { temperature: 14, minutes: 2 * 1440 } }));
+  assert.ok(list.length > 1);
+  for (const x of list) assert.deepEqual([x.boost.away, x.boost.then?.c], [false, x.id === id ? 12 : undefined], x.name);
+  // The panel can say which it is, whatever the length.
+  const [k] = await all(await post({ radiator: id, boost: { temperature: 13, minutes: 3 * 1440, away: false } }));
+  assert.equal(k.boost.away, false);
+  // One kept by the version before this: the long ones are rooms not in use.
+  const b = await kv.get(`boost:${id}`, 'json');
+  delete b.away; delete b.under;
+  await kv.put(`boost:${id}`, JSON.stringify(b));
+  relay = makeRelay();
+  assert.equal((await all(await ask('/radiators'))).find((x) => x.id === id).boost.away, true);
 });

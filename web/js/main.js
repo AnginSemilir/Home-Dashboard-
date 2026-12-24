@@ -2,7 +2,7 @@
 
 import { loadSettings, saveSettings, loadCache, saveCache } from './config.js';
 import { backoffMs, describeError, HttpError } from './util.js';
-import { inWindow, partsInTz, hhmm, startOfDay, weekdayShort, dayKey, localToMs } from './time.js';
+import { inWindow, partsInTz, hhmm, startOfDay, weekdayShort, dayKey } from './time.js';
 import { Octopus, costToday } from './octopus.js';
 import { PriceStats } from './stats.js';
 import { Bright, usageBetween, fixedCost } from './bright.js';
@@ -16,6 +16,7 @@ import { fetchEvents } from './calendar.js';
 import { fetchWeather } from './weather.js';
 import { fetchKia } from './kia.js';
 import { Radiators, atLeast } from './radiators.js';
+import { monthOf, yearOf, packEnergy } from './energy.js';
 import { HeatingScreen } from './heating-ui.js';
 import { actionFor, detectEnv, perform, musicApp, assistantApp, MUSIC_APPS } from './launcher.js';
 import * as ui from './ui.js';
@@ -169,20 +170,8 @@ let fuseChartStyle = readPref(FUSE_STYLE_KEY, ['split', 'stacked'], 'split');
 let fuseRangeLoad = { loading: false, error: '' };
 const FUSE_RANGE_FRESH = 30 * 60e3; // a month's or year's totals change slowly
 
-const pad2 = (n) => String(n).padStart(2, '0');
-const firstOfMonth = (y, m) => startOfDay(localToMs(`${y}-${pad2(m)}-01T12:00`, tz), tz);
-/** A month (`back` months before this one): { key, level: 'day', year, month, start, end }. */
-function monthPeriod(now, back = 0) {
-  const p = partsInTz(now, tz);
-  let y = p.y, m = p.m + back;
-  while (m < 1) { m += 12; y--; }
-  return { key: `M:${y}-${pad2(m)}`, level: 'day', year: y, month: m, start: firstOfMonth(y, m), end: m === 12 ? firstOfMonth(y + 1, 1) : firstOfMonth(y, m + 1) };
-}
-/** This year: { key, level: 'month', year, start, end }. */
-function yearPeriod(now) {
-  const y = partsInTz(now, tz).y;
-  return { key: `Y:${y}`, level: 'month', year: y, start: firstOfMonth(y, 1), end: firstOfMonth(y + 1, 1) };
-}
+const monthPeriod = (now, back = 0) => monthOf(now, back, tz);
+const yearPeriod = (now) => yearOf(now, tz);
 /** The month or year the chart is showing: { key, level, start, end } (null for the day view). */
 const fusePeriod = (view, now) => (view === 'D' ? null : view === 'M' ? monthPeriod(now) : yearPeriod(now));
 
@@ -202,9 +191,9 @@ function fuseAccount(now = Date.now()) {
 /**
  * Fetch what the headline and chart need beyond today's hours (once in a while, not on every refresh): this
  * month's days, last month's (the week before can start there: gas is estimated from it) and this year's months.
- * Real hourly gas needs none of it for the day.
+ * Real hourly gas needs none of it for the day. `all`: everything, for the phone app.
  */
-async function loadFuseRange({ gas = false } = {}) {
+async function loadFuseRange({ gas = false, all = false } = {}) {
   if (!fuse.signedIn || !settings.fuse.premisesId || fuseRangeLoad.loading) return;
   const now = Date.now(), id = settings.fuse.premisesId, acc = fuseAccount(now);
   // The headline's gas needs the month's days (estimating the newest ones from the week before) unless it is today's
@@ -216,6 +205,7 @@ async function loadFuseRange({ gas = false } = {}) {
   if (gas && !wanted.length) wanted.push(monthPeriod(now)); // the Heating screen compares the last weeks
   if (gasNeedsDays || gas) wanted.push(monthPeriod(now, -1));
   if (fuseChartView === 'Y') wanted.push(yearPeriod(now));
+  if (all) wanted.splice(0, wanted.length, monthPeriod(now), monthPeriod(now, -1), yearPeriod(now));
   const stale = wanted.filter((p) => { const have = state.fuseRanges[p.key]; return !(have?.pid === id && now - have.at < FUSE_RANGE_FRESH); });
   if (!stale.length) return;
   fuseRangeLoad = { loading: true, error: '' };
@@ -369,6 +359,30 @@ async function refreshFuse() {
   const last = (fuel) => Math.max(0, ...Object.values(state.fuseDays).map((d) => dayTotals(d[fuel]).last ?? 0)) || null;
   state.fuseNewest = { pid: id, elec: last('elec'), gas: last('gas') };
   await loadFuseRange(); // the month or year, if that's what's being shown (it has its own errors)
+  shareEnergy();
+}
+
+const SHARE_EVERY = 25 * 60e3; // the relay's store takes 1,000 writes a day, and the boiler rule uses most of them
+let shared = { at: 0, text: '', busy: false };
+/**
+ * Leave the gas and electricity readings with your relay, for the phone app: Fuse allows one sign-in, and it's this
+ * panel's. Only when there's something new; if it fails, the next refresh tries again.
+ */
+async function shareEnergy() {
+  if (shared.busy || !useFuse() || !fuse.signedIn || !radiators.configured || !atLeast(state.radiators?.version, '1.5.0') || Date.now() - shared.at < SHARE_EVERY) return;
+  if (Date.now() - (state.fuseDays[dayKey(Date.now(), tz)]?.at || 0) > 40 * 60e3) return; // just started: wait for today's from Fuse
+  shared.busy = true;
+  try {
+    await loadFuseRange({ all: true });
+    if (fuseRangeLoad.loading) return; // one was already on its way: next time
+    const readings = packEnergy({ days: state.fuseDays, ranges: state.fuseRanges, pid: settings.fuse.premisesId, heating: settings.heating });
+    const text = JSON.stringify(readings);
+    if (text !== shared.text || Date.now() - shared.at > 2 * 3600e3) {
+      await radiators.shareEnergy(readings);
+      shared.text = text;
+    }
+    shared.at = Date.now();
+  } catch (e) { console.warn('[energy] not shared', e); } finally { shared.busy = false; }
 }
 
 /** When Fuse's newest electricity reading ends (to turn the dot amber when readings stop, or never came). */
@@ -569,7 +583,7 @@ let heating;
 
 function keepRadiators(r) { state.radiators = { list: r.radiators, at: r.at, boiler: r.boiler, version: r.version }; }
 
-async function refreshRadiators({ fresh = false } = {}) { keepRadiators(await radiators.list({ fresh })); }
+async function refreshRadiators({ fresh = false } = {}) { keepRadiators(await radiators.list({ fresh })); shareEnergy(); }
 
 async function refreshHeatUse() {
   if (!atLeast(state.radiators?.version, '1.4.0')) return;

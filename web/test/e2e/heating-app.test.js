@@ -3,7 +3,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { startBrowser, openPanel, NOW, dayStartOf } from '../support/browser.js';
-import { installMocks, RAD_RELAY, RAD_KEY } from '../support/mocks.js';
+import { installMocks, houseEnergy, fuseSettings, RAD_RELAY, RAD_KEY } from '../support/mocks.js';
 
 let env;
 before(async () => { env = await startBrowser(); });
@@ -26,6 +26,7 @@ async function openPhone({ at = '', saved = false, viewport = PHONE, dark = true
 }
 const asked = (calls) => calls.filter((c) => c.service === 'radiators' && c.method === 'POST').map((c) => c.body);
 const toast = (page, text) => page.locator('.toast:not(.hidden)', { hasText: text }).waitFor();
+const tab = (page, name) => page.locator('.ha-nav').getByRole('button', { name });
 const boiler = () => ({ enabled: true, calling: true, since: Date.now() - 60e3, demand: ['Kitchen radiator'], fallback: false, ran: Date.now() });
 
 test('the panel shows a code for the phone, and the link in it opens the app connected, with the key out of the address', async () => {
@@ -44,7 +45,6 @@ test('the panel shows a code for the phone, and the link in it opens the app con
   assert.equal(await page.locator('.hr-row').count(), 8);
   assert.equal(new URL(page.url()).hash, '');
   await page.locator('.hs-boiler.on', { hasText: 'Boiler on for Kitchen' }).waitFor();
-  assert.equal(await page.getByRole('button', { name: 'Costs' }).count(), 0, 'costs need the panel\'s gas readings');
   assert.equal(await page.getByRole('button', { name: 'Back to the panel' }).count(), 0);
   assert.ok(calls.every((c) => ['radiators', 'ewelink', 'nest', 'google'].includes(c.service)), 'only the relay is contacted');
   // It opens straight there next time, showing the last answer at once.
@@ -74,7 +74,7 @@ test('boost, turn the dial and change a schedule; the phone\'s Back button goes 
   await toast(page, 'Spare bedroom: new schedule saved for Monday to Friday');
   await page.getByRole('button', { name: 'Back to all rooms' }).tap(); // the app's own Back uses up the same step
   await page.locator('h1', { hasText: 'Heating' }).waitFor();
-  await page.waitForFunction(() => !history.state?.deep);
+  await page.waitForFunction(() => !history.state?.depth);
 
   await page.getByRole('button', { name: 'Away' }).tap();
   await page.locator('.sh-card').waitFor();
@@ -128,7 +128,7 @@ test('it looks again each minute while it\'s on screen, says when it can\'t, and
   await down.ctx.close();
 
   for (const dark of [true, false]) for (const viewport of [PHONE, { width: 360, height: 740 }]) {
-    const { ctx, page, problems } = await openPhone({ saved: true, dark, viewport, boiler: boiler() });
+    const { ctx, page, problems } = await openPhone({ saved: true, dark, viewport, boiler: boiler(), energy: houseEnergy(NOW) });
     const fits = async (what) => assert.deepEqual(await page.evaluate(() => [...document.querySelectorAll('.heat-screen button, .heat-screen h1, .heat-screen h2, .heat-screen .hr-state')].filter((el) => { const b = el.getBoundingClientRect(); return b.width && !el.closest('.day') && (b.right > innerWidth + 1 || b.left < -1); }).map((el) => `${el.className} ${el.textContent.slice(0, 30)}`)), [], `${what} at ${viewport.width}`);
     await page.locator('.hr-row').first().waitFor();
     assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), dark ? 'dark' : 'light');
@@ -137,10 +137,80 @@ test('it looks again each minute while it\'s on screen, says when it can\'t, and
     await page.getByRole('button', { name: 'Temperature up' }).tap();
     await fits('a room');
     await page.getByRole('button', { name: 'Discard' }).tap();
+    await page.getByRole('button', { name: 'Not in use' }).tap();
+    await fits('not in use');
+    await page.goBack();
     await page.goBack();
     await page.getByRole('button', { name: 'Boost all' }).tap();
     await fits('boost all');
+    await page.goBack();
+    for (const t of ['Costs', 'Gas', 'Electricity']) { await tab(page, t).tap(); await page.locator('h1', { hasText: t === 'Costs' ? 'Heating costs' : t }).waitFor(); await fits(t); }
     assert.deepEqual(problems, []);
     await ctx.close();
   }
+});
+
+test('gas, electricity and costs: the panel leaves its Fuse readings with the relay, and the phone shows the same figures', async () => {
+  const panel = await openPanel(env, { settings: fuseSettings(NOW), fuse: true, fuseView: 'M', fuseFuel: 'elec', radiators: true, house: true });
+  await panel.page.locator('.price .big .num').waitFor();
+  const until = Date.now() + 8000;
+  const left = () => panel.calls.find((c) => c.service === 'radiators' && c.method === 'POST' && c.url.endsWith('/radiators/energy'));
+  while (!left() && Date.now() < until) await panel.page.waitForTimeout(50);
+  const month = await panel.page.locator('.price .big .num').textContent();
+  assert.deepEqual(panel.problems, []);
+  await panel.ctx.close();
+  const energy = left().body;
+  assert.doesNotMatch(JSON.stringify(energy), /prem-1|Test Street|07700|fuse-/, 'no account, address, number or sign-in');
+
+  const { ctx, page, calls, problems } = await openPhone({ saved: true, energy });
+  await page.locator('.hr-row').first().waitFor();
+  await tab(page, 'Electricity').tap();
+  await page.locator('.en-when h2', { hasText: 'Today so far' }).waitFor();
+  await page.getByRole('button', { name: 'Month', exact: true }).tap();
+  await page.locator('.en-when h2', { hasText: 'September so far' }).waitFor();
+  assert.equal(await page.locator('.en-big').textContent(), month);
+  // A bar's own figures, in pounds or kWh; then the month before.
+  await page.locator('.ch-hit').nth(9).tap();
+  assert.match(await page.locator('.en-read').textContent(), /^£\d\.\d\d for [\d.]+ kWh, Thu 10 Sept?$/);
+  assert.equal(await page.locator('.ch-bar.on').count(), 1);
+  await page.getByRole('button', { name: 'kWh' }).tap();
+  assert.equal(await page.locator('.ch-bar.on').count(), 1);
+  await page.getByRole('button', { name: 'The month before' }).tap();
+  await page.locator('.en-when h2', { hasText: /^August$/ }).waitFor();
+  assert.ok(await page.getByRole('button', { name: 'The month before' }).isDisabled());
+  assert.deepEqual(await page.locator('.en-row dt').allTextContents(), ['Yesterday', 'Average day, last 7 days', 'September so far', 'August', '2026 so far', 'What you pay']);
+
+  await tab(page, 'Costs').tap();
+  await page.locator('.co-row').first().waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Radiator sizes' }).count(), 0, 'those are the panel\'s to set');
+  await page.goBack(); // one step back, however many tabs
+  await page.locator('h1', { hasText: 'Heating' }).waitFor();
+  assert.ok(await page.locator('.hr-row').first().isVisible());
+  assert.ok(calls.every((c) => c.service !== 'fuse'), 'the phone never asks Fuse');
+  assert.deepEqual(problems, []);
+  await ctx.close();
+});
+
+test('gas is read once a day: no hours, and the newest days are estimates; old readings, none, and an older relay say so', async () => {
+  const at = Date.parse('2026-09-25T08:41:00Z');
+  let { ctx, page } = await openPhone({ saved: true, energy: { at: Date.now() - 26 * 3600e3, data: houseEnergy(at) } });
+  await tab(page, 'Gas').tap();
+  await page.locator('.en-when h2', { hasText: 'Last 7 days' }).waitFor();
+  assert.equal(await page.getByRole('button', { name: 'Day', exact: true }).count(), 0);
+  assert.match(await page.locator('.en-sum p').textContent(), /^About \d+ kWh\. £\d\.\d\d of it is estimated, because gas is read about once a day\.$/);
+  await page.locator('.ch-hit').nth(5).tap();
+  assert.match(await page.locator('.en-read').textContent(), /^About £\d\.\d\d Thu 24 Sept?, until gas is read$/);
+  await page.locator('.en-from.old', { hasText: 'The wall panel last sent readings at 07:41 yesterday' }).waitFor().catch(async () => assert.match(await page.locator('.en-from.old').textContent(), /yesterday/));
+  await ctx.close();
+
+  ({ ctx, page } = await openPhone({ saved: true }));
+  await tab(page, 'Gas').tap();
+  await page.locator('.hs-empty', { hasText: 'No readings yet. The wall panel sends its gas and electricity readings' }).waitFor();
+  await ctx.close();
+
+  ({ ctx, page } = await openPhone({ saved: true, relay14: true }));
+  await page.locator('.hr-row').first().waitFor();
+  await tab(page, 'Electricity').tap();
+  await page.locator('.hs-empty', { hasText: 'need the newer relay (version 1.5.0)' }).waitFor();
+  await ctx.close();
 });
