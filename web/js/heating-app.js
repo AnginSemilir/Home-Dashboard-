@@ -2,7 +2,7 @@
 // The Heating screen on its own, for a phone, with Gas and Electricity beside it: heating/ on the panel's site. It
 // talks to the same relay as the panel (which leaves its gas and electricity readings there) and needs only the relay's
 // address and access key, which come from the panel's code (Settings → Radiators → Use on a phone), from a phone that
-// has the app already (Add another phone), or are typed in. They stay in this browser.
+// has the app already (Settings → Add another phone), or are typed in. They stay in this browser.
 
 import { h, svg, describeError } from './util.js';
 import { UI } from './icons.js';
@@ -12,6 +12,7 @@ import { qrSvg } from './qr.js';
 import { HeatingScreen } from './heating-ui.js';
 import { gasBars } from './energy.js';
 import { drawEnergy, FUEL } from './energy-ui.js';
+import { loadLook, saveLook, applyLook, drawSettings } from './phone-settings.js';
 
 const KEPT = 'heating.app.v1'; // the last answer, so the app opens with something to show
 const EVERY = 60e3; // look again this often while it's on screen
@@ -26,15 +27,11 @@ function takeEnergy(e) { if (!e) return; energy = e; Object.assign(settings.heat
 if (energy) takeEnergy(energy);
 const take = (r) => { state = { list: r.radiators, at: r.at, boiler: r.boiler, version: r.version }; };
 
-// ---------- Light or dark, as the phone is ----------
-const light = matchMedia('(prefers-color-scheme: light)');
-function theme() {
-  document.documentElement.dataset.theme = light.matches ? 'light' : 'dark';
-  document.documentElement.style.colorScheme = light.matches ? 'light' : 'dark';
-  document.querySelector('meta[name="theme-color"]').content = light.matches ? '#f4f5f7' : '#0a0b0d';
-}
-light.addEventListener('change', theme);
-theme();
+// ---------- Colours and text size ----------
+const light = matchMedia('(prefers-color-scheme: light)'), look = loadLook();
+const dress = () => applyLook(look, light.matches);
+light.addEventListener('change', dress);
+dress();
 
 // ---------- Messages ----------
 const toastEl = h('div', { class: 'toast hidden', role: 'status' });
@@ -49,7 +46,7 @@ function toast(text, ms = 3500, action = null) {
 // ---------- The screen, with the phone's Back button ----------
 let install = null; // Chrome's offer to put the app on the home screen
 
-const TABS = [['rooms', 'radiator', 'Rooms'], ['costs', 'pound', 'Costs'], ['gas', FUEL.gas.icon, 'Gas'], ['elec', FUEL.elec.icon, 'Electricity']];
+const TABS = [['rooms', 'radiator', 'Rooms'], ['costs', 'pound', 'Costs'], ['gas', FUEL.gas.icon, 'Gas'], ['elec', FUEL.elec.icon, 'Electricity'], ['settings', 'gear', 'Settings']];
 
 class PhoneHeating extends HeatingScreen {
   constructor(api, tz) {
@@ -67,7 +64,7 @@ class PhoneHeating extends HeatingScreen {
   get costing() { return this.full && !!energy; }
 
   drawHead(now, data) {
-    const title = { costs: 'Heating costs', gas: 'Gas', elec: 'Electricity' }[this.view];
+    const title = { costs: 'Heating costs', gas: 'Gas', elec: 'Electricity', settings: 'Settings' }[this.view];
     if (title) this.head.replaceChildren(h('h1', {}, title)); else super.drawHead(now, data);
     this.nav.replaceChildren(...TABS.map(([view, ico, label]) => {
       const on = this.view === view || (view === 'rooms' && this.view === 'room');
@@ -76,6 +73,7 @@ class PhoneHeating extends HeatingScreen {
   }
 
   drawBody(now, data) {
+    if (this.view === 'settings') return this.drawSettings();
     const fuel = { gas: 'gas', elec: 'elec' }[this.view];
     if (!fuel && this.view !== 'costs') return super.drawBody(now, data);
     if (!energy) return [h('div', { class: 'hs-empty' }, !this.keeps && data ? 'Gas, electricity and costs need the newer relay (version 1.5.0). See docs/radiators.md.' : 'No readings yet. The wall panel sends its gas and electricity readings here every half hour, while it\'s on and signed in to Fuse.')];
@@ -85,7 +83,20 @@ class PhoneHeating extends HeatingScreen {
     return drawEnergy({ energy, fuel, at: this.shown[fuel], set: (x) => { Object.assign(this.shown[fuel], x); this.render(); }, width: this.el.clientWidth - parseFloat(box.paddingLeft) - parseFloat(box.paddingRight), fs, now, tz: this.tz });
   }
 
+  drawSettings() {
+    const v = state?.version;
+    return drawSettings({
+      look, setLook: (x) => { Object.assign(look, x); saveLook(look); dress(); this.render(); },
+      boostMin: settings.heating.boostMin, setBoost: (min) => { settings.heating.boostMin = min; saveSettings(settings); this.render(); },
+      connection: status?.error ? 'Not working' : status?.ok ? 'Connected' : '',
+      about: !v ? '' : `Your relay is version ${v}.${this.keeps ? '' : ' Gas, electricity and costs need version 1.5.0.'}`,
+      share: () => this.ask({ kind: 'share' }),
+      connect: () => { this.ask({ kind: 'connect' }); connect(); },
+    });
+  }
+
   drawSheet(now) {
+    if (this.asking?.kind === 'connect') { this.sheet.classList.add('hidden'); return; } // it has the whole screen
     if (this.asking?.kind !== 'share') { super.drawSheet(now); return; }
     if (this.sheet.querySelector('.ha-code')) return; // nothing in it changes
     this.sheet.classList.remove('hidden');
@@ -111,6 +122,7 @@ class PhoneHeating extends HeatingScreen {
 
   back() {
     if (this.leaving) { this.leaving = false; this.render(); return; } // we went back ourselves
+    if (!form.classList.contains('hidden')) { if (relay.configured) shut(); return; }
     if (this.asking) this.ask(null);
     else if (this.view !== 'rooms') this.go('rooms');
   }
@@ -130,8 +142,6 @@ const screen = new PhoneHeating({
   toast,
   foot: () => [
     install ? h('button', { class: 'hs-btn go', type: 'button', onclick: addToHome }, svg(UI.plus), 'Add to home screen') : '',
-    h('button', { class: 'hs-btn', type: 'button', onclick: () => screen.ask({ kind: 'share' }) }, svg(UI.phone), 'Add another phone'),
-    h('button', { class: 'ha-link', type: 'button', onclick: () => connect() }, 'Connection'),
   ],
 }, settings.tz);
 
@@ -180,7 +190,7 @@ function connect({ link = null, why = '' } = {}) {
   const go = h('button', { class: 'hs-btn go', type: 'submit' }, 'Connect');
   const f = h('form', { novalidate: true },
     h('h1', {}, has ? (link ? 'Use this relay instead?' : 'Connection') : 'Control the heating from this phone'),
-    has ? '' : h('p', {}, 'On the wall panel, open Settings, then Radiators, and press “Use on a phone”. Or, on a phone that has this app already, press “Add another phone”. Then scan the code with this phone\'s camera, or type the address and key here.'),
+    has ? '' : h('p', {}, 'On the wall panel, open Settings, then Radiators, and press “Use on a phone”. Or, on a phone that has this app already, open its Settings and press “Add another phone”. Then scan the code with this phone\'s camera, or type the address and key here.'),
     h('label', {}, 'Relay address', address), h('label', {}, 'Access key', key), says,
     h('div', { class: 'ha-buttons' }, go,
       has ? h('button', { class: 'hs-btn', type: 'button', onclick: () => shut() }, 'Cancel') : '',
@@ -211,13 +221,21 @@ async function join({ relay: address, key }) {
   read();
 }
 
-function shut() { form.classList.add('hidden'); form.replaceChildren(); screen.open(); }
+/** Back to what was there before: Settings, if it was opened from there. */
+function shut() {
+  form.classList.add('hidden');
+  form.replaceChildren();
+  if (screen.asking?.kind !== 'connect') { screen.open(); return; }
+  screen.el.classList.remove('hidden');
+  screen.ask(null);
+}
 
 function forget() {
   Object.assign(settings.radiators, { relay: '', key: '' });
   saveSettings(settings);
   state = use = energy = status = null;
   localStorage.removeItem(KEPT);
+  screen.reset();
   connect();
 }
 
