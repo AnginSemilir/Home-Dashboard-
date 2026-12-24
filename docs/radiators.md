@@ -42,6 +42,8 @@ The Heating screen also works on its own, as an app on a phone's home screen. It
 2. Scan it with the phone's camera and open the link. The heating opens, already connected.
 3. Press **Add to home screen** at the bottom, if it's there. Otherwise use the browser's own menu.
 
+**Another phone:** press **Add another phone** at the bottom of the app's *Rooms* tab, and scan the code on its screen. You don't need the panel.
+
 It works anywhere with an internet connection. Along the bottom are four tabs:
 
 - **Rooms**: everything the panel's Heating screen does.

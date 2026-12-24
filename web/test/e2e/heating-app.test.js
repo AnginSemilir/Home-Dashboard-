@@ -3,6 +3,8 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { startBrowser, openPanel, NOW, dayStartOf } from '../support/browser.js';
+import { qrSvg } from '../../js/qr.js';
+import { phoneLink } from '../../js/radiators.js';
 import { installMocks, houseEnergy, fuseSettings, RAD_RELAY, RAD_KEY } from '../support/mocks.js';
 
 let env;
@@ -111,6 +113,31 @@ test('connecting by hand: a wrong key says so, the relay\'s setup link fills in 
   await ctx.close();
 });
 
+test('a phone that has the app can show the code for another one; Back, or leaving the app, puts it away', async () => {
+  const { ctx, page, problems } = await openPhone({ saved: true });
+  const share = page.getByRole('button', { name: 'Add another phone' }), code = page.locator('.ha-code svg');
+  await share.tap();
+  await code.waitFor();
+  // The same code the panel shows, for the same page.
+  const link = phoneLink(env.url, { relay: RAD_RELAY, key: RAD_KEY }), dots = (s) => s.match(/fill="#000" d="([^"]+)"/)[1];
+  assert.equal(await code.locator('path').last().getAttribute('d'), dots(qrSvg(link)));
+  assert.doesNotMatch(await page.locator('body').innerText(), new RegExp(RAD_KEY), 'the key itself is never written out');
+  assert.equal(new URL(page.url()).hash, '');
+  await page.goBack();
+  assert.equal(await code.count(), 0);
+  assert.ok(await page.locator('.hr-row').first().isVisible());
+  await share.tap();
+  await code.waitFor();
+  await page.evaluate(() => { Object.defineProperty(document, 'visibilityState', { value: 'hidden', configurable: true }); document.dispatchEvent(new Event('visibilitychange')); });
+  assert.equal(await code.count(), 0);
+  assert.deepEqual(problems, []);
+  await ctx.close();
+  // And that link opens the app connected on the other phone.
+  const other = await openPhone({ at: new URL(link).hash });
+  await other.page.locator('.hr-row').first().waitFor();
+  await other.ctx.close();
+});
+
 test('it looks again each minute while it\'s on screen, says when it can\'t, and fits a phone in light and dark', async () => {
   const live = await openPhone({ saved: true, clock: 'install' });
   await live.page.locator('.hr-row').first().waitFor();
@@ -133,6 +160,10 @@ test('it looks again each minute while it\'s on screen, says when it can\'t, and
     await page.locator('.hr-row').first().waitFor();
     assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), dark ? 'dark' : 'light');
     await fits('rooms');
+    await page.getByRole('button', { name: 'Add another phone' }).tap();
+    await fits('the code');
+    assert.ok(await page.locator('.ha-code').evaluate((el) => { const b = el.getBoundingClientRect(); return b.top >= 0 && b.bottom <= innerHeight && b.width > 200; }), 'the whole code is on screen');
+    await page.goBack();
     await page.locator('.hr-row[data-id="h-nursery"] .hr-id').tap();
     await page.getByRole('button', { name: 'Temperature up' }).tap();
     await fits('a room');

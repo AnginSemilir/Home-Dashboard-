@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // The Heating screen on its own, for a phone, with Gas and Electricity beside it: heating/ on the panel's site. It
-// talks to the same relay as the panel (which leaves its gas and electricity readings there) and needs only the relay's address and access key, which come from the panel's code (Settings → Radiators → Use on
-// a phone) or are typed in. They stay in this browser.
+// talks to the same relay as the panel (which leaves its gas and electricity readings there) and needs only the relay's
+// address and access key, which come from the panel's code (Settings → Radiators → Use on a phone), from a phone that
+// has the app already (Add another phone), or are typed in. They stay in this browser.
 
 import { h, svg, describeError } from './util.js';
 import { UI } from './icons.js';
 import { loadSettings, saveSettings } from './config.js';
-import { Radiators, atLeast, readRelayLink } from './radiators.js';
+import { Radiators, atLeast, phoneLink, readRelayLink } from './radiators.js';
+import { qrSvg } from './qr.js';
 import { HeatingScreen } from './heating-ui.js';
 import { gasBars } from './energy.js';
 import { drawEnergy, FUEL } from './energy-ui.js';
@@ -83,6 +85,18 @@ class PhoneHeating extends HeatingScreen {
     return drawEnergy({ energy, fuel, at: this.shown[fuel], set: (x) => { Object.assign(this.shown[fuel], x); this.render(); }, width: this.el.clientWidth - parseFloat(box.paddingLeft) - parseFloat(box.paddingRight), fs, now, tz: this.tz });
   }
 
+  drawSheet(now) {
+    if (this.asking?.kind !== 'share') { super.drawSheet(now); return; }
+    if (this.sheet.querySelector('.ha-code')) return; // nothing in it changes
+    this.sheet.classList.remove('hidden');
+    this.sheet.replaceChildren(h('div', { class: 'sh-card', role: 'dialog', 'aria-label': 'Add another phone' },
+      h('button', { class: 'sh-close', type: 'button', 'aria-label': 'Close', onclick: () => this.ask(null) }, svg(UI.close)),
+      h('h2', {}, 'Add another phone'),
+      h('p', {}, 'Scan this with the other phone\'s camera and open the link. The app opens there, already connected.'),
+      h('div', { class: 'ha-code' }, svg(qrSvg(phoneLink(new URL('..', location.href), settings.radiators)))),
+      h('p', {}, 'Anyone who scans it can control the heating and see your gas and electricity use, so don\'t send it as a screenshot.')));
+  }
+
   /** A room, another tab or a sheet is one step in (a sheet over a room, two); Back comes out a step rather than closing the app. */
   render() {
     super.render();
@@ -116,6 +130,7 @@ const screen = new PhoneHeating({
   toast,
   foot: () => [
     install ? h('button', { class: 'hs-btn go', type: 'button', onclick: addToHome }, svg(UI.plus), 'Add to home screen') : '',
+    h('button', { class: 'hs-btn', type: 'button', onclick: () => screen.ask({ kind: 'share' }) }, svg(UI.phone), 'Add another phone'),
     h('button', { class: 'ha-link', type: 'button', onclick: () => connect() }, 'Connection'),
   ],
 }, settings.tz);
@@ -165,7 +180,7 @@ function connect({ link = null, why = '' } = {}) {
   const go = h('button', { class: 'hs-btn go', type: 'submit' }, 'Connect');
   const f = h('form', { novalidate: true },
     h('h1', {}, has ? (link ? 'Use this relay instead?' : 'Connection') : 'Control the heating from this phone'),
-    has ? '' : h('p', {}, 'On the wall panel, open Settings, then Radiators, and press “Use on a phone”. Scan the code with this phone\'s camera. Or type the same address and key here.'),
+    has ? '' : h('p', {}, 'On the wall panel, open Settings, then Radiators, and press “Use on a phone”. Or, on a phone that has this app already, press “Add another phone”. Then scan the code with this phone\'s camera, or type the address and key here.'),
     h('label', {}, 'Relay address', address), h('label', {}, 'Access key', key), says,
     h('div', { class: 'ha-buttons' }, go,
       has ? h('button', { class: 'hs-btn', type: 'button', onclick: () => shut() }, 'Cancel') : '',
@@ -230,7 +245,7 @@ addEventListener('hashchange', () => { if (readRelayLink(location.href)) start()
 
 const onScreen = () => document.visibilityState === 'visible' && screen.isOpen;
 setInterval(() => { if (!onScreen()) return; if (Date.now() - (state?.at || 0) > EVERY - 10e3) read(); else screen.render(); }, 30e3);
-document.addEventListener('visibilitychange', () => { if (onScreen()) { screen.render(); if (Date.now() - (state?.at || 0) > 15e3) read(); } else screen.flush(); });
+document.addEventListener('visibilitychange', () => { if (onScreen()) { screen.render(); if (Date.now() - (state?.at || 0) > 15e3) read(); } else { screen.flush(); if (screen.asking?.kind === 'share') screen.ask(null); } }); // (the code isn't left in the list of open apps)
 addEventListener('online', () => { if (onScreen()) read(); });
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('../sw.js').catch(() => {});
