@@ -12,6 +12,10 @@ body { overflow: hidden; overscroll-behavior: contain; }
 .co-name { white-space: normal; line-height: 1.2; }
 .ha-link { min-height: 44px; padding: 0 0.4em; color: var(--muted); text-decoration: underline; text-underline-offset: 0.25em; }
 
+/* ---------- Add another phone ---------- */
+.ha-code { width: min(17em, 100%); }
+.ha-code svg { display: block; width: 100%; height: auto; border-radius: 12px; }
+
 /* ---------- The tabs along the bottom ---------- */
 .ha-nav { grid-row: 4; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); margin: 0 -1em; border-top: 1px solid var(--line); }
 .ha-tab { display: grid; justify-items: center; align-content: center; gap: 0.2em; min-height: 58px; color: var(--muted); font-size: 0.8em; font-weight: 600; }

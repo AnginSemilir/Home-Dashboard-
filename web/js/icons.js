@@ -30,6 +30,7 @@ export const UI = {
   speaker: S('<rect x="6" y="3" width="12" height="18" rx="2.5"/><circle cx="12" cy="14.5" r="3"/><circle cx="12" cy="7.5" r=".8" fill="currentColor"/>'),
   volume: S('<path d="M4 9.5v5h3.5L12 19V5L7.5 9.5z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/>'),
   close: S('<path d="M6 6l12 12M18 6L6 18"/>'),
+  phone: S('<rect x="7" y="3" width="10" height="18" rx="2.2"/><path d="M10.8 18.2h2.4"/>'),
   bolt: S('<path d="M13 2.5L4.5 13.5H11l-1 8 8.5-11H12z" fill="currentColor"/>'),
   pound: S('<path d="M16.5 6.5A4 4 0 0 0 9 8.5v9.5M6 12.5h7M6 18.5h12"/>'),
   thermo: S('<path d="M14 14.8V5a2 2 0 0 0-4 0v9.8a4 4 0 1 0 4 0z"/>'),
