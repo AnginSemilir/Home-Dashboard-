@@ -42,15 +42,16 @@ The Heating screen also works on its own, as an app on a phone's home screen. It
 2. Scan it with the phone's camera and open the link. The heating opens, already connected.
 3. Press **Add to home screen** at the bottom, if it's there. Otherwise use the browser's own menu.
 
-**Another phone:** press **Add another phone** at the bottom of the app's *Rooms* tab, and scan the code on its screen. You don't need the panel.
+**Another phone:** in the app, **Settings** → **Add another phone**, and scan the code on its screen. You don't need the panel.
 
-It works anywhere with an internet connection. Along the bottom are four tabs:
+It works anywhere with an internet connection. Along the bottom are five tabs:
 
 - **Rooms**: everything the panel's Heating screen does.
 - **Costs**: what each room's heating has cost, the same figures as on the panel.
 - **Gas** and **Electricity**: what each has cost over a day, week, month or year, with a chart in pounds or kWh, and how that compares. Tap a bar for its figures, or the arrows for the days and months before.
+- **Settings**: colours (day, night, sepia, or the same as the phone), text size, how long a one-tap boost lasts, adding another phone, and this phone's connection to the relay.
 
-The last three need your gas and electricity to come from **Fuse** on the panel. Fuse allows one sign-in and the panel has it, so the panel leaves a copy of its readings with your relay about every half hour, while it's on, and the phone reads them there. The copy has the usage and cost figures and your radiator sizes. It has no name, address, account number or sign-in. Gas is read about once a day, so its newest days are estimates, shown lighter.
+Costs, Gas and Electricity need your gas and electricity to come from **Fuse** on the panel. Fuse allows one sign-in and the panel has it, so the panel leaves a copy of its readings with your relay about every half hour, while it's on, and the phone reads them there. The copy has the usage and cost figures and your radiator sizes. It has no name, address, account number or sign-in. Gas is read about once a day, so its newest days are estimates, shown lighter.
 
 The code holds your access key, so anyone who scans it can control the heating and see what you use. The key is kept in that phone's browser and sent only to your relay. If a phone is lost, change `ACCESS_KEY` on the relay, then update the panel, your other phones and Claude's connector.
 
