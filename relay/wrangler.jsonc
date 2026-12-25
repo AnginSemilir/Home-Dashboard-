@@ -1,0 +1,14 @@
+// How Cloudflare deploys the radiators relay from this repository by itself (docs/radiators.md, "Updating the relay").
+// Its secrets (the eWeLink, Google and access keys) aren't here: they stay on Cloudflare, and a deploy never removes them.
+{
+  "name": "radiators-relay",
+  "main": "radiators-relay.js",
+  "compatibility_date": "2026-12-22",
+  "workers_dev": true,
+  "preview_urls": false,
+  "keep_vars": true, // variables set on Cloudflare (BOILER_ON_C and so on) stay too
+  "observability": { "enabled": true },
+  // Where the sign-ins, boosts and history are kept. The id only names the store: it's no use without the account.
+  "kv_namespaces": [{ "binding": "TOKENS", "id": "aed6f334160042fd818de9e237731de5" }],
+  "triggers": { "crons": ["*/2 * * * *"] } // the boiler rule, and the end of boosts
+}

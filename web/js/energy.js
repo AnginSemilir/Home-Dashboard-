@@ -29,9 +29,10 @@ const round = (x) => Math.round(x * 1000) / 1000;
 
 /**
  * What the panel leaves with the relay: today's and yesterday's hours, two months' days and this year's months, for each
- * fuel, and the radiator sizes. No name, address or account.
+ * fuel, the radiator sizes, and where the panel is to the nearest 0.1° (about 10 km), for the outdoor temperature in
+ * the relay's heating history. No name, address or account.
  */
-export function packEnergy({ days = {}, ranges = {}, pid, heating = {} }) {
+export function packEnergy({ days = {}, ranges = {}, pid, heating = {}, weather = {} }) {
   const bars = (list) => (list || []).map((b) => [b.start, b.end, round(b.kwh), round(b.pence), round(b.standingP || 0), b.inProgress ? 1 : 0]);
   const periods = {}, has = { elec: false, gas: false };
   for (const [key, d] of Object.entries({ ...days, ...ranges })) {
@@ -39,7 +40,9 @@ export function packEnergy({ days = {}, ranges = {}, pid, heating = {} }) {
     periods[key] = { elec: bars(d.elec), gas: bars(d.gas) };
     for (const f of FUELS) if (d.has?.[f]) has[f] = true;
   }
-  return { v: 1, has, periods, heating: Object.fromEntries(SHARED_HEATING.map((k) => [k, heating[k]])) };
+  const near = (x) => (Number.isFinite(x) ? Math.round(x * 10) / 10 : null);
+  const place = near(weather.lat) != null && near(weather.lon) != null ? { lat: near(weather.lat), lon: near(weather.lon) } : null;
+  return { v: 1, has, periods, heating: Object.fromEntries(SHARED_HEATING.map((k) => [k, heating[k]])), ...(place ? { place } : {}) };
 }
 
 /** The relay's answer, checked: { at, has, periods, heating }, or null if nothing has been left there. */

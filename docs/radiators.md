@@ -51,7 +51,7 @@ It works anywhere with an internet connection. Along the bottom are five tabs:
 - **Gas** and **Electricity**: what each has cost over a day, week, month or year, with a chart in pounds or kWh, and how that compares. Tap a bar for its figures, or the arrows for the days and months before.
 - **Settings**: colours (day, night, sepia, or the same as the phone), text size, how long a one-tap boost lasts, adding another phone, and this phone's connection to the relay.
 
-Costs, Gas and Electricity need your gas and electricity to come from **Fuse** on the panel. Fuse allows one sign-in and the panel has it, so the panel leaves a copy of its readings with your relay about every half hour, while it's on, and the phone reads them there. The copy has the usage and cost figures and your radiator sizes. It has no name, address, account number or sign-in. Gas is read about once a day, so its newest days are estimates, shown lighter.
+Costs, Gas and Electricity need your gas and electricity to come from **Fuse** on the panel. Fuse allows one sign-in and the panel has it, so the panel leaves a copy of its readings with your relay about every half hour, while it's on, and the phone reads them there. The copy has the usage and cost figures, your radiator sizes, and where the panel is to about 10 km (for the outdoor temperature in the heating history). It has no name, address, account number or sign-in. Gas is read about once a day, so its newest days are estimates, shown lighter.
 
 The code holds your access key, so anyone who scans it can control the heating and see what you use. The key is kept in that phone's browser and sent only to your relay. If a phone is lost, change `ACCESS_KEY` on the relay, then update the panel, your other phones and Claude's connector.
 
@@ -118,13 +118,14 @@ Like the Fuse relay, nothing needs changing in the repository: the panel already
 2. **Name**: *Home radiators*. **URL**: your worker's address followed by `/mcp/` and your access key, like `https://radiators-relay.yourname.workers.dev/mcp/YOURKEY`. The setup page shows it ready to copy. Leave the OAuth settings empty.
 3. **Add**, then turn it on in a chat. Try *"What are my radiators at?"* or *"Put the kitchen back on its schedule"*.
 
-Claude gets six tools:
+Claude gets seven tools:
 
 - **list_radiators**: the temperatures, targets, modes and batteries;
 - **set_radiator_temperature**: a temperature for one radiator or all of them, which puts them on Manual;
 - **set_radiator_mode**: *schedule*, *manual* or *off*;
 - **boost_radiator**: a temperature for a while, for one radiator or all of them, then back by itself (*"warm the spare room until 5"*, or *"we won't use the living room for two weeks"*);
 - **get_radiator_schedule**: a valve's weekly schedule, day by day;
+- **get_heating_history**: every half hour's room temperatures and heating, the boiler, the weather outside (from Open-Meteo), and each day's gas and electricity, for up to 14 days at a time. The relay records it while the boiler rule is on, and keeps it for about a year;
 - **set_radiator_schedule**: replace some days of it (*"make the kitchen 21 from 6 to 8 every evening"*). The relay reads the schedule first, leaves the other days alone, and reads it back to check it was kept. The answer shows it before and after.
 
 eWeLink sometimes reports an error (4002) for a change that went through. The relay checks what the radiator is really set to before telling you it failed.
@@ -133,8 +134,18 @@ Claude normally asks before it uses a connector's tool, and you can change that 
 
 ### Updating the relay
 
-The panel's site updates by itself, but the relay is your own copy. When there's a new version, open [relay/radiators-relay.js](../relay/radiators-relay.js), press **Copy raw file**, and in Cloudflare open the worker → **Edit code**, select everything, paste, then **Deploy**. Its secrets, sign-in and boosts stay. The version is on the line that starts `const VERSION`.
+The panel's site updates by itself, but the relay is your own copy on Cloudflare. Link it to this repository once and it updates by itself too. It's all settings pages, so a phone's browser will do:
 
+1. Sign in at [dash.cloudflare.com](https://dash.cloudflare.com) → **Workers & Pages** → **radiators-relay** → **Settings** → **Builds** → **Connect**.
+2. Choose **GitHub**, allow Cloudflare to use the repository (only this one is needed), and pick it.
+3. Set the **branch** to the one the panel is published from, and the **root directory** (or *Path*) to `/relay`. Leave the build command empty and the deploy command as `npx wrangler deploy`. Leave builds for other branches off.
+4. Save. The next change to that branch deploys the relay.
+
+[relay/wrangler.jsonc](../relay/wrangler.jsonc) tells Cloudflare what to deploy. Your secrets, sign-ins, boosts and history stay as they are. If you use your own copy of this repository, put your own KV namespace's id in that file first.
+
+**By hand instead:** open [relay/radiators-relay.js](../relay/radiators-relay.js), press **Copy raw file**, and in Cloudflare open the worker → **Edit code**, select everything, paste, then **Deploy**. The version is on the line that starts `const VERSION`.
+
+- **1.6.0** keeps a year of half-hourly room temperatures, which Claude can read (*get_heating_history*) to work out how well the house holds its heat.
 - **1.5.0** adds gas, electricity and costs on the phone, rooms not in use for up to 90 days (before it, 14), and going back to that after a boost.
 - **1.4.0** added boosts, schedules and the heating log.
 
@@ -207,7 +218,7 @@ It uses the Google sign-in you already made for the panel (docs/google.md).
 
 ## Updating the relay
 
-The panel updates itself, but the relay is a copy in your own Cloudflare account. When the panel says it needs a newer one: open [relay/radiators-relay.js](../relay/radiators-relay.js), press **Copy raw file**, then Cloudflare → your worker → **Edit code** → select everything, paste, **Deploy**. Your secrets, sign-ins and history stay. The setup page shows the version. If the update gave Claude new tools, disconnect and reconnect the connector to see them.
+The panel updates itself, but the relay is a copy in your own Cloudflare account. When the panel says it needs a newer one, see [Updating the relay](#updating-the-relay). Your secrets, sign-ins and history stay. The setup page shows the version. If the update gave Claude new tools, disconnect and reconnect the connector to see them.
 
 ## Keeping it private
 

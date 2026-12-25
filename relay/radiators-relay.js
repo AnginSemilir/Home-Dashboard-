@@ -9,11 +9,13 @@
 // radiators run the boiler: every 2 minutes, while any radiator is heating it turns the Nest up so the boiler fires,
 // and once none is, back down. A boost (a temperature for a while) is ended by the same trigger, so it ends even if
 // the panel is off. It stores the two sign-ins, that rule's last decision, the boosts under way, and how long each
-// room heated each day for the last two months (what the panel's costs are worked out from), and the latest gas and
-// electricity readings the panel shares, for your phone to show.
+// room heated each day for the last two months (what the panel's costs are worked out from), the latest gas and
+// electricity readings the panel shares, for your phone to show, and a year of half-hourly room temperatures, for
+// working out how well the house holds its heat.
 // Setup: docs/radiators.md. Tests: web/test/unit/radiators-relay.test.js.
 //
-// To deploy: Cloudflare dashboard → Workers & Pages → Create → Create Worker → Edit code, paste this whole file, Deploy.
+// It can deploy itself from GitHub (relay/wrangler.jsonc; docs/radiators.md, "Updating the relay"). By hand: Cloudflare
+// dashboard → Workers & Pages → Create → Create Worker → Edit code, paste this whole file, Deploy.
 // Then, on the worker (docs/radiators.md has every click):
 //   Settings → Variables and Secrets, each as a *Secret*:
 //     EWELINK_APP_ID, EWELINK_APP_SECRET   your app's APPID and APP SECRET from dev.ewelink.cc
@@ -41,8 +43,8 @@ const CRON_RENEW_BEFORE = 8 * DAY; // …and the daily trigger a day sooner, so 
 const LIST_FRESH = 30e3; // reuse eWeLink's answer for 30 s: the free app allows 50,000 calls a month
 const GAP = 600; // ms between calls when changing several radiators (eWeLink asks for 500 ms or more)
 const STATE_LIFE = 15 * 60e3; // how long a Connect eWeLink link stays valid
-export const MIN_C = 4, MAX_C = 35;
-const VERSION = '1.5.0';
+const MIN_C = 4, MAX_C = 35; // (not exported: Cloudflare only takes functions and objects)
+const VERSION = '1.6.0';
 const TIMEOUT = 15e3; // give up on eWeLink or Google after this long, rather than hang
 const HEARTBEAT = 10 * 60e3; // save that the boiler rule ran at least this often (144 KV writes a day, of 1,000)
 const BOOST_MIN = 5, BOOST_MAX = 90 * 24 * 60; // minutes a boost can last
@@ -50,6 +52,9 @@ const AWAY_FROM = 24 * 60; // some rooms held for this long or more aren't in us
 const ENERGY_MAX = 64 * 1024; // characters of gas and electricity readings the panel can share with your phone
 const HALF_HOUR = 30 * 60e3;
 const TRACE = 48; // half hours of temperatures and heating kept for the panel's charts: a day
+const ARCHIVE_EVERY = 12; // half hours between saving them to the long history: 4 KV writes a day
+const HISTORY_LIFE = 400 * DAY / 1000; // seconds each month of it is kept
+const HISTORY_DAYS = 14; // the most Claude can read at once (the free plan allows little working time)
 const LOG_DAYS = 62; // days of heating minutes kept: this month and last
 const STALE = 30 * 60e3; // …so that if it hasn't for this long, the timer has stopped, and the panel says so
 
@@ -118,7 +123,8 @@ export function localDay(ms, tz = 'Europe/London') {
 
 /**
  * Bring the heating log up to `now`. `log`: { at, on: ids heating since then (valve open and boiler running), boiler,
- * days: { date: { boiler: minutes, rooms: { id: minutes } } }, trace: { slot, t: { id: [°C × 10] }, h: { id: [minutes] } } }.
+ * days: { date: { boiler: minutes, rooms: { id: minutes } } }, trace: { slot, t: { id: [°C × 10] }, h: { id: [minutes] },
+ * b: [boiler minutes] }, kept: the first half hour not yet in the long history }.
  * It is saved whenever a room starts or stops (and every 10 minutes), so what was heating since `at` is known exactly
  * without a write every run. A gap longer than two missed saves (the trigger stopped) isn't counted as heating.
  */
@@ -136,13 +142,15 @@ export function keepLog(log, list, calling, now = Date.now(), tz = 'Europe/Londo
   const t = {}, h = {};
   for (const id of Object.keys(old.trace?.t || {})) t[id] = along(old.trace.t[id], null);
   for (const id of Object.keys(old.trace?.h || {})) h[id] = along(old.trace.h[id], 0);
+  const boil = along(old.trace?.b, null); // null: the rule wasn't running then
+  boil[TRACE - 1] ??= 0;
   // What was heating since the last save, shared out over the half hours and days it covers.
   if (now > old.at && now - old.at <= 2.2 * HEARTBEAT && (old.boiler || old.on.length)) {
     for (let from = old.at; from < now;) {
       const to = Math.min(now, (slotOf(from) + 1) * HALF_HOUR);
       const min = (to - from) / 60e3, key = localDay(from, tz), i = TRACE - 1 - (slot - slotOf(from));
       const d = (days[key] ??= { boiler: 0, rooms: {} });
-      if (old.boiler) d.boiler += min;
+      if (old.boiler) { d.boiler += min; if (i >= 0) boil[i] = (boil[i] ?? 0) + min; }
       for (const id of old.on) {
         d.rooms[id] = (d.rooms[id] || 0) + min;
         if (i >= 0) (h[id] ??= Array(TRACE).fill(0))[i] += min;
@@ -152,7 +160,7 @@ export function keepLog(log, list, calling, now = Date.now(), tz = 'Europe/Londo
   }
   const tidy = (x) => Math.round(x * 10) / 10;
   for (const d of Object.values(days)) { d.boiler = tidy(d.boiler); for (const id of Object.keys(d.rooms)) d.rooms[id] = tidy(d.rooms[id]); }
-  for (const row of Object.values(h)) row.forEach((x, i) => { row[i] = tidy(x); });
+  for (const row of [...Object.values(h), boil]) row.forEach((x, i) => { if (x != null) row[i] = tidy(x); });
   for (const r of list || []) {
     if (r.tempC == null || !r.online) continue;
     (t[r.id] ??= Array(TRACE).fill(null))[TRACE - 1] = Math.round(r.tempC * 10);
@@ -163,8 +171,28 @@ export function keepLog(log, list, calling, now = Date.now(), tz = 'Europe/Londo
     at: now, boiler: !!calling,
     on: list ? (calling ? list.filter((r) => r.online && r.heating).map((r) => r.id).sort() : []) : (calling ? old.on : []),
     days: Object.fromEntries(keep.map((k) => [k, days[k]])),
-    trace: { slot, t, h },
+    trace: { slot, t, h, b: boil },
+    ...(old.kept ? { kept: old.kept } : {}),
   };
+}
+
+// ---------- The long history: a KV value a month, history:2026-12 ----------
+// { from: its first half hour, names: { id: name }, t: { id: [°C × 10] }, h: { id: [minutes] }, b: [boiler minutes] }
+const monthOf = (slot) => new Date(slot * HALF_HOUR).toISOString().slice(0, 7);
+const monthStart = (month) => Date.parse(`${month}-01T00:00:00Z`) / HALF_HOUR;
+
+/** Copy the log's half hours from `from` up to (not including) `to` into a month's history. */
+export function addHistory(month, old, log, names, from, to) {
+  const start = monthStart(month), h = old?.from === start ? old : { from: start, names: {}, t: {}, h: {}, b: [] };
+  const { slot, t, h: heat, b } = log.trace;
+  const put = (row, s, v) => { while (row.length < s - start) row.push(null); row[s - start] = v; };
+  Object.assign(h.names, names);
+  for (let s = Math.max(from, start, slot - TRACE + 1); s < to && monthOf(s) === month; s++) {
+    const i = TRACE - 1 - (slot - s);
+    put(h.b, s, b?.[i] ?? null);
+    for (const id of Object.keys(t)) { put((h.t[id] ??= []), s, t[id][i]); put((h.h[id] ??= []), s, b?.[i] == null ? null : heat[id]?.[i] ?? 0); }
+  }
+  return h;
 }
 
 /** The rule's state in a sentence (the setup page, the panel and Claude all show it). */
@@ -471,6 +499,20 @@ export const TOOLS = [
     title: 'Read a radiator\'s schedule',
     description: 'Read the weekly schedule kept on one radiator valve, or on all of them: for each day, the times when the target temperature changes. Read it before changing it.',
     inputSchema: { type: 'object', properties: { radiator: RADIATOR_ARG }, required: ['radiator'], additionalProperties: false },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: 'get_heating_history',
+    title: 'Read the heating history',
+    description: `Read what the house has been doing, for working out how well it holds its heat: every half hour, each room's temperature and how long its radiator heated, how long the boiler ran, and the weather outside; then each day's gas and electricity from the meters. CSV, up to ${HISTORY_DAYS} days at a time, going back up to a year. It is long: save it to a file and compute from that.`,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        days: { type: 'integer', minimum: 1, maximum: HISTORY_DAYS, description: 'How many days (default 7).' },
+        until: { type: 'string', description: 'The last day, YYYY-MM-DD. Default: today, up to now.' },
+      },
+      additionalProperties: false,
+    },
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   {
@@ -893,9 +935,22 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
     if (boilerKey(state) !== boilerKey(before) || heats || now - (before.ran || 0) >= HEARTBEAT) {
       // Turned off while this run was under way: leave it off.
       if (!(await loadBoiler(env)).enabled) return { ...state, enabled: false };
+      try { await archive(env, log, list); } catch { /* the log still has it for a day: tried again at the next save */ }
       await env.TOKENS.put('boiler', JSON.stringify({ ...state, log, changed: now, ran: now }));
     }
     return state;
+  }
+
+  /** Every six hours, copy the half hours that are finished to the long history. */
+  async function archive(env, log, list) {
+    const { slot } = log.trace, from = Math.max(log.kept || 0, slot - TRACE + 1);
+    if (slot - from < ARCHIVE_EVERY) return;
+    const names = Object.fromEntries((list || []).map((r) => [r.id, r.name]));
+    for (const month of new Set([monthOf(from), monthOf(slot - 1)])) {
+      const key = `history:${month}`;
+      await env.TOKENS.put(key, JSON.stringify(addHistory(month, await env.TOKENS.get(key, 'json'), log, names, from, slot)), { expirationTtl: HISTORY_LIFE });
+    }
+    log.kept = slot;
   }
 
   /** Turn the boiler rule on or off. Off: the Nest goes back to being a plain thermostat. */
@@ -944,6 +999,55 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
     return kept ? { agoMs: Math.max(0, Date.now() - kept.at), data: kept.data } : { agoMs: null, data: null };
   }
 
+  /** Outdoor weather by the hour from Open-Meteo (free, no key), near where the panel is: { hour: [°C, km/h, W/m²] }. */
+  async function weather(place, from, to) {
+    const day = (ms) => new Date(ms).toISOString().slice(0, 10);
+    const host = Date.now() - from > 80 * DAY ? 'archive-api.open-meteo.com/v1/archive' : 'api.open-meteo.com/v1/forecast';
+    const q = new URLSearchParams({ latitude: place.lat, longitude: place.lon, hourly: 'temperature_2m,wind_speed_10m,shortwave_radiation', start_date: day(from), end_date: day(to), timeformat: 'unixtime', timezone: 'GMT' });
+    const r = await http(`https://${host}?${q}`);
+    if (!r.ok) throw new Error(`Open-Meteo answered ${r.status}`);
+    const { hourly: w } = await r.json();
+    return Object.fromEntries((w?.time || []).map((t, i) => [t * 1000, [w.temperature_2m?.[i], w.wind_speed_10m?.[i], w.shortwave_radiation?.[i]]]));
+  }
+
+  /** What Claude reads to work out how well the house holds its heat: half hours as CSV, then each day's gas and electricity. */
+  async function history(env, { days = 7, until } = {}) {
+    const n = Math.min(HISTORY_DAYS, Math.max(1, Math.round(Number(days)) || 7));
+    const last = until ? Date.parse(`${until}T00:00:00Z`) : Math.floor(Date.now() / DAY) * DAY; // midnight at its start
+    if (!Number.isFinite(last) || last > Date.now()) throw new Problem(400, 'Give the last day as YYYY-MM-DD, not after today.');
+    const start = (last - (n - 1) * DAY) / HALF_HOUR, end = Math.max(start + 1, Math.floor(Math.min(last + DAY, Date.now()) / HALF_HOUR));
+    const months = {};
+    for (const m of new Set([monthOf(start), monthOf(end - 1)])) months[m] = await env.TOKENS.get(`history:${m}`, 'json');
+    // The last few hours are still in the log.
+    const log = (await loadBoiler(env)).log, kept = log?.trace ? Math.max(log.kept || 0, log.trace.slot - TRACE + 1) : Infinity;
+    for (const m of Object.keys(months)) if (log?.trace?.slot > kept) months[m] = addHistory(m, months[m], log, {}, kept, log.trace.slot);
+    const names = Object.assign({}, ...Object.values(months).map((m) => m?.names || {}));
+    const ids = [...new Set(Object.values(months).flatMap((m) => Object.keys(m?.t || {})))];
+    if (!ids.length) return 'No history yet. The relay records it while the boiler rule is on, and saves it every six hours.';
+    const shared = (await env.TOKENS.get('energy', 'json'))?.data, notes = [];
+    let out = {};
+    if (Number.isFinite(shared?.place?.lat) && Number.isFinite(shared.place.lon)) {
+      try { out = await weather(shared.place, start * HALF_HOUR, (end - 1) * HALF_HOUR); } catch (e) { notes.push(`No outdoor weather: ${e.message}.`); }
+    } else notes.push('No outdoor weather: the panel hasn\'t shared where it is yet.');
+    const cell = (v, tenth) => (v == null ? '' : tenth ? v / 10 : v);
+    const quoted = (s) => String(s).replace(/[",\n]/g, ' ').trim();
+    const rows = [['time_utc', 'outdoor_c', 'wind_kmh', 'sun_w_m2', 'boiler_min', ...ids.flatMap((id) => [`${quoted(names[id] || id)} c`, `${quoted(names[id] || id)} heat_min`])].join(',')];
+    for (let s = start; s < end; s++) {
+      const m = months[monthOf(s)], i = s - monthStart(monthOf(s)), ms = s * HALF_HOUR;
+      rows.push([new Date(ms).toISOString().slice(0, 16), ...(out[ms] || ['', '', '']).map((x) => cell(x)), cell(m?.b?.[i]), ...ids.flatMap((id) => [cell(m?.t[id]?.[i], true), cell(m?.h[id]?.[i])])].join(','));
+    }
+    // Daily meter readings, if the panel shares them: [start, end, kWh, …]. A gas day of 0 hasn't been read yet.
+    const tz = env.HOME_TZ || 'Europe/London', daily = {};
+    for (const [key, p] of Object.entries(shared?.periods || {})) {
+      if (!key.startsWith('M:')) continue;
+      for (const f of ['gas', 'elec']) for (const b of p?.[f] || []) if (b[2] > 0 && b[0] >= start * HALF_HOUR - DAY && b[0] < end * HALF_HOUR) (daily[localDay(b[0], tz)] ??= {})[f] = b[2];
+    }
+    const meter = Object.keys(daily).sort().map((d) => [d, cell(daily[d].gas), cell(daily[d].elec)].join(','));
+    if (!meter.length) notes.push('No daily gas or electricity: the panel hasn\'t shared any yet.');
+    return ['Every half hour, UTC. Outdoor figures are hourly. heat_min: minutes that radiator was heating (valve open and boiler running). Blank: not recorded.',
+      ...notes, ...rows, ...(meter.length ? ['', 'day,gas_kwh,electricity_kwh', ...meter] : [])].join('\n');
+  }
+
   // --- MCP (Streamable HTTP, without sessions: every call stands alone) ---
   async function tool(env, name, args) {
     if (name === 'list_radiators') {
@@ -956,6 +1060,7 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
       const targets = pick(await radiators(env, { fresh: true }), args.radiator);
       return targets.map((x) => `${x.name} (${x.mode === 'schedule' ? 'following it' : `not following it: ${x.mode}`}): ${weekWords(cached.weeks.get(x.id))}`).join('\n');
     }
+    if (name === 'get_heating_history') return history(env, args);
     if (name === 'set_radiator_schedule') return changeSchedule(env, args.radiator, args.days, args.periods);
     if (name === 'boost_radiator') {
       const end = Number(args.minutes) === 0;

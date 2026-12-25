@@ -180,7 +180,7 @@ test('settings: day, sepia and night, text size and how long a boost lasts, kept
   await colour('Sepia').tap();
   await page.getByRole('button', { name: 'Large' }).tap();
   await page.getByRole('button', { name: '30 min' }).tap();
-  await page.locator('.st-about', { hasText: 'Your relay is version 1.5.0.' }).waitFor();
+  await page.locator('.st-about', { hasText: /^Your relay is version \d+\.\d+\.\d+\.$/ }).waitFor();
   await page.reload();
   await page.locator('.hr-row').first().waitFor();
   assert.deepEqual([await root('paper'), await root('fs')], [SEPIA, '18px']);

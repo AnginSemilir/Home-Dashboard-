@@ -4,7 +4,8 @@
 // what the panel and Claude (MCP) can read and change, what it refuses, and the boiler rule.
 import { test, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeRelay, sign, parseRadiator, pick, changeFor, describe, decide, boilerConfig, boilerWords, BOILER, parseDay, dayCode, weekWords, DAYS, keepLog, localDay, weekCodes, leftWords } from '../../../relay/radiators-relay.js';
+import { readFile } from 'node:fs/promises';
+import { makeRelay, sign, parseRadiator, pick, changeFor, describe, decide, boilerConfig, boilerWords, BOILER, parseDay, dayCode, weekWords, DAYS, keepLog, addHistory, localDay, weekCodes, leftWords } from '../../../relay/radiators-relay.js';
 
 const PANEL = 'https://anginsemilir.github.io';
 const RELAY = 'https://radiators-relay.example.workers.dev';
@@ -327,7 +328,7 @@ test('Claude (MCP): only at the secret address; initialize, the tools, and notif
   assert.equal(await r.text(), '');
 
   const tools = (await (await mcp({ jsonrpc: '2.0', id: 3, method: 'tools/list' })).json()).result.tools;
-  assert.deepEqual(tools.map((t) => t.name), ['list_radiators', 'set_radiator_temperature', 'set_radiator_mode', 'boost_radiator', 'get_radiator_schedule', 'set_radiator_schedule']);
+  assert.deepEqual(tools.map((t) => t.name), ['list_radiators', 'set_radiator_temperature', 'set_radiator_mode', 'boost_radiator', 'get_radiator_schedule', 'get_heating_history', 'set_radiator_schedule']);
   for (const t of tools) assert.equal(t.inputSchema.type, 'object');
   assert.equal(tools[0].annotations.readOnlyHint, true);
   assert.deepEqual(tools[2].inputSchema.properties.mode.enum, ['schedule', 'manual', 'off']);
@@ -1085,4 +1086,71 @@ test('the whole house down for days isn\'t "not in use": a room that is goes bac
   await kv.put(`boost:${id}`, JSON.stringify(b));
   relay = makeRelay();
   assert.equal((await all(await ask('/radiators'))).find((x) => x.id === id).boost.away, true);
+});
+
+test('the long history: saved every six hours by month, once each, and only what was recorded', async () => {
+  const HALF = 1800e3, at = Date.parse('2026-12-31T20:05:00Z'), list = (c, heating) => [{ id: 'k', name: 'Kitchen', online: true, heating, tempC: c }, { id: 'l', name: 'Living room', online: true, heating: false, tempC: 18 }];
+  // Eight hours over new year, saved every ten minutes; the boiler ran for the first hour.
+  let log = null;
+  for (let m = 0; m <= 480; m += 10) log = keepLog(log, list(18 + m / 60 / 10, m < 60), m < 60, at + m * 60e3);
+  const slot = Math.floor((at + 480 * 60e3) / HALF), from = Math.floor(at / HALF);
+  assert.deepEqual(log.trace.b.slice(-17, -13), [25, 30, 5, 0], 'boiler minutes by the half hour');
+  assert.equal(log.trace.b[0], null, 'before it started isn\'t 0');
+  const dec = addHistory('2026-12', null, log, { k: 'Kitchen' }, from, slot), jan = addHistory('2027-01', null, log, {}, from, slot);
+  assert.equal(dec.from, Date.parse('2026-12-01T00:00:00Z') / HALF);
+  assert.equal(dec.b.length, 31 * 48, 'to the end of the month');
+  assert.deepEqual(dec.h.k.slice(-8), [25, 30, 5, 0, 0, 0, 0, 0]);
+  assert.equal(dec.t.k.at(-1), 184);
+  assert.equal(dec.t.k[0], null);
+  assert.equal(jan.t.l.length, 8);
+  assert.deepEqual(addHistory('2026-12', JSON.parse(JSON.stringify(dec)), log, {}, from, slot), dec, 'saving the same hours again changes nothing');
+});
+
+test('the boiler rule saves the history itself, and Claude reads it with the weather and the meters', async () => {
+  googleEnv(); fakeNest({ heatC: 16 });
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  await kv.put('google', JSON.stringify({ rt: 'g-rt-1' }));
+  await kv.put('boiler', JSON.stringify({ enabled: true }));
+  assert.match((await callTool('get_heating_history', {})).content[0].text, /No history yet/);
+  const saves = () => [...kv.m.keys()].filter((k) => k.startsWith('history:'));
+  await runTrigger();
+  // As it is for the first run of a version that keeps history: a day in the log, none of it saved.
+  assert.ok(saves().length >= 1);
+  const kept = boilerState().log.kept, now = Math.floor(Date.now() / 1800e3);
+  assert.ok(now - kept <= 1);
+  const puts = kv.put;
+  let n = 0;
+  kv.put = async (k, ...a) => { if (k.startsWith('history:')) n++; return puts.call(kv, k, ...a); };
+  await runTrigger();
+  assert.equal(n, 0, 'not again until six hours are up');
+
+  const day = (ms) => new Date(ms).toISOString().slice(0, 10), midnight = Math.floor(Date.now() / DAY) * DAY;
+  await ask('/radiators/energy', { method: 'POST', body: JSON.stringify({ v: 1, place: { lat: 53.5, lon: -2.2 }, periods: { [`M:${day(midnight - DAY).slice(0, 7)}`]: { gas: [[midnight - DAY, midnight, 41.2, 380, 12, 0], [midnight, midnight + DAY, 0, 12, 12, 1]], elec: [[midnight - DAY, midnight, 9.1, 250, 52, 0]] } } }) });
+  answers['/v1/forecast'] = (c) => {
+    assert.deepEqual([c.url.host, c.url.searchParams.get('latitude'), c.url.searchParams.get('start_date'), c.url.searchParams.get('end_date')], ['api.open-meteo.com', '53.5', day(midnight - DAY), day(Date.now() - 1)]);
+    return { hourly: { time: [(midnight - DAY) / 1000], temperature_2m: [4.5], wind_speed_10m: [12], shortwave_radiation: [0] } };
+  };
+  const text = (await callTool('get_heating_history', { days: 2 })).content[0].text, lines = text.split('\n');
+  const head = lines.find((l) => l.startsWith('time_utc')).split(',');
+  assert.deepEqual(head.slice(0, 5), ['time_utc', 'outdoor_c', 'wind_kmh', 'sun_w_m2', 'boiler_min']);
+  assert.ok(head.includes('Kitchen c') && head.includes('Kitchen heat_min'));
+  assert.match(text, new RegExp(`^${day(midnight - DAY)}T00:00,4\\.5,12,0,`, 'm'));
+  assert.match(text, new RegExp(`^${day(midnight - DAY)},41\\.2,9\\.1$`, 'm'));
+  assert.doesNotMatch(text, new RegExp(`^${day(midnight)},0`, 'm'), 'a gas day that hasn\'t been read isn\'t 0');
+  for (const l of lines.filter((x) => /^\d{4}-\d\d-\d\dT/.test(x))) assert.equal(l.split(',').length, head.length);
+
+  // The weather can't be had: the rest still comes, and says so. A silly date is refused.
+  answers['/v1/forecast'] = () => new Response('busy', { status: 503 });
+  assert.match((await callTool('get_heating_history', { days: 1 })).content[0].text, /No outdoor weather: Open-Meteo answered 503\./);
+  assert.equal((await callTool('get_heating_history', { until: 'soon' })).isError, true);
+  assert.equal((await callTool('get_heating_history', { until: '2999-01-01' })).isError, true);
+});
+
+test('the deploy settings name the worker, its store and its timer, and hold no secrets', async () => {
+  const text = await readFile(new URL('../../../relay/wrangler.jsonc', import.meta.url), 'utf8');
+  const c = JSON.parse(text.replace(/^\s*\/\/.*$/gm, '').replace(/ \/\/ .*$/gm, ''));
+  assert.deepEqual([c.name, c.main, c.keep_vars, c.triggers.crons, c.kv_namespaces.map((k) => k.binding)], ['radiators-relay', 'radiators-relay.js', true, ['*/2 * * * *'], ['TOKENS']]);
+  assert.equal(c.vars, undefined);
+  // Cloudflare refuses a module that exports a plain number or string.
+  for (const [k, v] of Object.entries(await import('../../../relay/radiators-relay.js'))) assert.match(typeof v, /^(function|object)$/, k);
 });
