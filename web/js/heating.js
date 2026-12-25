@@ -95,6 +95,7 @@ export function stateOf(r, now, tz = DEFAULT_TZ) {
   const target = plan?.c ?? r.targetC;
   const then = plan?.next ? `${deg(plan.next.c)} from ${whenWords(plan.next.at, now, tz)}` : '';
   if (r.heating) return { key: 'heating', text: `Warming to ${deg(target)}` };
+  if (r.temp?.until > now) return { key: 'idle', text: `Temporary until ${dateWords(r.temp.until, tz)}` };
   return { key: 'idle', text: then || `${deg(target)} all week` };
 }
 

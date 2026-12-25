@@ -25,6 +25,7 @@ The research behind this, with sources, is in [research/2026-12-06-ewelink-trvzb
 - **Back to schedule** and **Turn off** do what they say. *Off* only stops the room getting very cold (the valve's frost temperature, usually 7°).
 - **Not in use** is for a room nobody will use for days or weeks. Pick a temperature (12° to start with) and the day it's back in use, up to 90 days away. It goes back to its schedule at the start of that day. **Change dates** changes it, and **Back to schedule** ends it early. In the meantime you can still boost the room for an hour or two: it goes low again afterwards. *Boost all* leaves it alone, and so does *Away*, unless the house is away for longer.
 - **To change the schedule, tap a stretch of a day.** Change its temperature or when it starts, or drag its edge. *Add a change* splits it in two, and *Remove* takes it out (a valve holds up to six stretches a day). A change goes to the days that already had the same schedule, such as Monday to Friday. You can pick just that day, or every day. Nothing is sent until you press **Save schedule**, and then **Undo** puts the old one back.
+- **Temporary schedule** is for different times until a certain day, such as while you have visitors. Pick the day the usual schedule comes back (up to 90 days away), change the times, then press **Save until**. Or change the times first and press **Save until…**. The usual schedule comes back by itself at the start of that day. Until then the room says *Temporary until* and the day, anything you change is to the temporary schedule, **Change date** moves the day, and **End now** brings the usual one back at once. If the valve is offline on the day, the relay keeps trying. Each room has its own.
 
 **Costs.** What each room's heating has cost today, over 7 days and this month. See *How the costs are worked out*, below.
 
@@ -32,7 +33,7 @@ A room called *Nursery* or *Baby* is never boosted above 20° by one tap or by B
 
 The panel checks the radiators every 5 minutes (every 15 at night), and every minute while the Heating screen is open. A radiator only warms up when the boiler is heating.
 
-Boosts are ended by the relay, not the panel, so they end even if the tablet is off. If someone changes the room by hand in the meantime (on the valve, or in the eWeLink app), the boost is forgotten and their change stays.
+Boosts and temporary schedules are ended by the relay, not the panel, so they end even if the tablet is off. If someone changes the room by hand in the meantime (on the valve, or in the eWeLink app), the boost is forgotten and their change stays.
 
 ### On your phone
 
@@ -126,7 +127,7 @@ Claude gets seven tools:
 - **boost_radiator**: a temperature for a while, for one radiator or all of them, then back by itself (*"warm the spare room until 5"*, or *"we won't use the living room for two weeks"*);
 - **get_radiator_schedule**: a valve's weekly schedule, day by day;
 - **get_heating_history**: every half hour's room temperatures and heating, the boiler, the weather outside (from Open-Meteo), and each day's gas and electricity, for up to 14 days at a time. The relay records it while the boiler rule is on, and keeps it for about a year;
-- **set_radiator_schedule**: replace some days of it (*"make the kitchen 21 from 6 to 8 every evening"*). The relay reads the schedule first, leaves the other days alone, and reads it back to check it was kept. The answer shows it before and after.
+- **set_radiator_schedule**: replace some days of it (*"make the kitchen 21 from 6 to 8 every evening"*). The relay reads the schedule first, leaves the other days alone, and reads it back to check it was kept. The answer shows it before and after. It can also be for a while (*"…until the 7th, then back to normal"*).
 
 eWeLink sometimes reports an error (4002) for a change that went through. The relay checks what the radiator is really set to before telling you it failed.
 
@@ -145,6 +146,7 @@ The panel's site updates by itself, but the relay is your own copy on Cloudflare
 
 **By hand instead:** open [relay/radiators-relay.js](../relay/radiators-relay.js), press **Copy raw file**, and in Cloudflare open the worker → **Edit code**, select everything, paste, then **Deploy**. The version is on the line that starts `const VERSION`.
 
+- **1.7.0** adds temporary schedules: the relay keeps the usual one and puts it back on the day you choose.
 - **1.6.0** keeps a year of half-hourly room temperatures, which Claude can read (*get_heating_history*) to work out how well the house holds its heat.
 - **1.5.0** adds gas, electricity and costs on the phone, rooms not in use for up to 90 days (before it, 14), and going back to that after a boost.
 - **1.4.0** added boosts, schedules and the heating log.
