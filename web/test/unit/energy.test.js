@@ -17,7 +17,10 @@ test('what the panel leaves: only its own property\'s figures and the radiator s
     pid: 'mine', days: { '2026-12-24': { pid: 'mine', at: 5, elec: [bar], gas: [], has: { elec: true, gas: false } }, '2026-12-23': { pid: 'theirs', elec: [bar], gas: [] } },
     ranges: { 'M:2026-12': { pid: 'mine', elec: [], gas: [bar], has: { elec: true, gas: true }, skipped: 2 } },
     heating: { sizes: { a: 'l' }, noValve: 's', baseKwh: 6, gasP: 8.5, boostMin: '60' },
+    weather: { lat: 53.4812, lon: -2.2437, place: 'Home Street' },
   });
+  assert.deepEqual(sent.place, { lat: 53.5, lon: -2.2 }, 'near enough for the weather, not the address');
+  assert.doesNotMatch(JSON.stringify(sent), /Home Street|53\.48/);
   assert.doesNotMatch(JSON.stringify(sent), /mine|theirs|boostMin/);
   assert.deepEqual(Object.keys(sent.periods), ['2026-12-24', 'M:2026-12']);
   const got = read(JSON.parse(JSON.stringify(sent)));

@@ -375,7 +375,7 @@ async function shareEnergy() {
   try {
     await loadFuseRange({ all: true });
     if (fuseRangeLoad.loading) return; // one was already on its way: next time
-    const readings = packEnergy({ days: state.fuseDays, ranges: state.fuseRanges, pid: settings.fuse.premisesId, heating: settings.heating });
+    const readings = packEnergy({ days: state.fuseDays, ranges: state.fuseRanges, pid: settings.fuse.premisesId, heating: settings.heating, weather: settings.weather });
     const text = JSON.stringify(readings);
     if (text !== shared.text || Date.now() - shared.at > 2 * 3600e3) {
       await radiators.shareEnergy(readings);
