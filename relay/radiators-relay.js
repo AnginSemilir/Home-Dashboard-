@@ -8,7 +8,7 @@
 // renews it by itself. Optionally it also signs in to your Nest (Google's Smart Device Management API) and lets the
 // radiators run the boiler: every 2 minutes, while any radiator is heating it turns the Nest up so the boiler fires,
 // and once none is, back down. A boost (a temperature for a while) is ended by the same trigger, so it ends even if
-// the panel is off. It stores the two sign-ins, that rule's last decision, the boosts under way, and how long each
+// the panel is off; so is a temporary schedule, and the usual one put back. It stores the two sign-ins, that rule's last decision, the boosts and temporary schedules under way, and how long each
 // room heated each day for the last two months (what the panel's costs are worked out from), the latest gas and
 // electricity readings the panel shares, for your phone to show, and a year of half-hourly room temperatures, for
 // working out how well the house holds its heat.
@@ -44,7 +44,7 @@ const LIST_FRESH = 30e3; // reuse eWeLink's answer for 30 s: the free app allows
 const GAP = 600; // ms between calls when changing several radiators (eWeLink asks for 500 ms or more)
 const STATE_LIFE = 15 * 60e3; // how long a Connect eWeLink link stays valid
 const MIN_C = 4, MAX_C = 35; // (not exported: Cloudflare only takes functions and objects)
-const VERSION = '1.6.0';
+const VERSION = '1.7.0';
 const TIMEOUT = 15e3; // give up on eWeLink or Google after this long, rather than hang
 const HEARTBEAT = 10 * 60e3; // save that the boiler rule ran at least this often (144 KV writes a day, of 1,000)
 const BOOST_MIN = 5, BOOST_MAX = 90 * 24 * 60; // minutes a boost can last
@@ -389,6 +389,7 @@ export function describe(r) {
   if (r.boost?.away) parts.push('not in use');
   if (r.boost) parts.push(`for ${leftWords(r.boost.leftMs)} more, then ${r.boost.then ? `${fmt(r.boost.then.c)}°C while it isn't in use` : r.boost.back === 'schedule' ? 'back on its schedule' : r.boost.back === 'off' ? 'off again' : 'back to what it was'}`);
   parts.push(r.heating ? 'valve open, heating' : 'not heating');
+  if (r.temp) parts.push(`on a temporary schedule for ${leftWords(r.temp.leftMs)} more, then its usual one`);
   if (r.battery != null) parts.push(`battery ${r.battery}%`);
   if (!r.online) parts.push('OFFLINE in eWeLink');
   return `${r.name}: ${parts.join(', ')}`;
@@ -519,7 +520,8 @@ export const TOOLS = [
     name: 'set_radiator_schedule',
     title: 'Change a radiator\'s schedule',
     description: 'Replace the schedule of one radiator valve (or all of them) for the days given; other days stay as they are. Call get_radiator_schedule first, and keep every period the user did not ask to change. '
-      + 'Give the whole day: the first period must start at 00:00, each period lasts until the next one, the last until midnight, and there are at most 6 a day. It does not change the radiator\'s mode: the schedule only runs in "schedule" mode. The answer gives the schedule before and after.',
+      + 'Give the whole day: the first period must start at 00:00, each period lasts until the next one, the last until midnight, and there are at most 6 a day. It does not change the radiator\'s mode: the schedule only runs in "schedule" mode. The answer gives the schedule before and after. '
+      + 'For a schedule that is only for a while (a holiday, a visitor), give minutes: the usual schedule comes back by itself afterwards. While a temporary schedule is on, changes without minutes are to the temporary one.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -529,8 +531,9 @@ export const TOOLS = [
           type: 'array', minItems: 1, maxItems: 12, description: 'The whole day, in order.',
           items: { type: 'object', properties: { start: { type: 'string', description: 'When it starts, 24-hour HH:MM.' }, temperature: { type: 'number', minimum: MIN_C, maximum: MAX_C, description: 'Target in °C, in steps of 0.5.' } }, required: ['start', 'temperature'], additionalProperties: false },
         },
+        minutes: { type: 'integer', minimum: 0, maximum: BOOST_MAX, description: 'Only for a temporary schedule: how many minutes until the usual one comes back (up to 90 days). Leave out to change it for good. 0 brings the usual one back now (no days or periods needed).' },
       },
-      required: ['radiator', 'days', 'periods'], additionalProperties: false,
+      required: ['radiator'], additionalProperties: false,
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   },
@@ -538,7 +541,7 @@ export const TOOLS = [
 const INSTRUCTIONS = 'These tools control the Sonoff TRVZB radiator valves in the user\'s home, through their eWeLink account. Temperatures are °C. '
   + 'Call list_radiators first to see the radiators\' names. Setting a temperature switches that radiator to manual mode until it is set back to "schedule". '
   + 'To change a radiator for a while, use boost_radiator: it goes back by itself. '
-  + 'To change what a radiator does at certain times, change its schedule (get_radiator_schedule, then set_radiator_schedule) rather than its temperature. '
+  + 'To change what a radiator does at certain times, change its schedule (get_radiator_schedule, then set_radiator_schedule) rather than its temperature. With minutes, the change is temporary and the usual schedule comes back by itself. '
   + 'A radiator only gets warm while the boiler is heating. If the boiler rule is on (list_radiators says), the boiler fires by itself '
   + 'whenever any radiator is heating, through the Nest thermostat: don\'t change the Nest\'s temperature, change the radiators.';
 
@@ -798,8 +801,84 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
     return { before, after, kept };
   }
 
+  // --- A schedule for a while ---
+  // The usual week waits in its own KV value, week:<id> = { until, back: { mon: codes, … } }, saved before the valve is
+  // changed so it can't be lost, and kept two months past its end in case the valve is offline then. `tries` and `next`:
+  // how often putting it back has failed, and when to try again (less and less often: eWeLink allows 50,000 calls a month).
+  const weekMem = new Map(); // id → { at, w }, as boostMem
+  const WEEK_LIFE = 60 * DAY;
+  async function loadWeek(env, id) {
+    const m = weekMem.get(id);
+    return m && Date.now() - m.at < 90e3 ? m.w : await env.TOKENS.get(`week:${id}`, 'json');
+  }
+  async function saveWeek(env, id, w) {
+    if (w) await env.TOKENS.put(`week:${id}`, JSON.stringify(w), { expirationTtl: Math.round((Math.max(w.until, Date.now()) - Date.now() + WEEK_LIFE) / 1000) });
+    else await env.TOKENS.delete(`week:${id}`);
+    weekMem.set(id, { at: Date.now(), w });
+  }
+  /** Does the valve hold this week? */
+  const holds = (id, week) => DAYS.every((d) => String(cached.weeks.get(id)?.[d]).toLowerCase() === String(week[d]).toLowerCase());
+  /** The temporary schedule a valve is on: { until, back }. Not if its week is the usual one already. */
+  async function tempWeek(env, id) {
+    const w = await loadWeek(env, id);
+    return w && !holds(id, w.back) ? w : null;
+  }
+
+  /** Change a valve's week: for good, or for so many minutes. While it's on a temporary one, that is what's changed. */
+  async function useWeek(env, x, codesFor, minutes) {
+    const old = await tempWeek(env, x.id), min = minutes == null ? null : Math.round(Number(minutes));
+    if (min != null && !(min >= BOOST_MIN && min <= BOOST_MAX)) throw new Problem(400, `Give how long the schedule is for as ${BOOST_MIN} minutes to 90 days.`);
+    if (min != null) {
+      const now = cached.weeks.get(x.id);
+      if (!DAYS.every((d) => parseDay(now?.[d]))) throw new Problem(502, 'eWeLink didn\'t send a schedule the relay understands, so it was left alone. Change it in the eWeLink app.');
+      await saveWeek(env, x.id, { until: Date.now() + min * 60e3, back: old?.back || Object.fromEntries(DAYS.map((d) => [d, now[d]])) });
+    } else if (old && old.until <= Date.now()) {
+      // Its time is up, but the valve hasn't taken the usual one back yet: this is a change to the usual one.
+      const r = await putWeek(env, x, (slots) => ({ ...old.back, ...codesFor(slots) }));
+      await saveWeek(env, x.id, null);
+      return r;
+    } else if (!old && await loadWeek(env, x.id)) await saveWeek(env, x.id, null); // left over: it mustn't undo this one later
+    // If this fails, what was saved stays: with the usual week still on the valve it counts for nothing.
+    return putWeek(env, x, codesFor);
+  }
+
+  /** Put usual schedules back: those that are due (every run of the trigger), or `who`'s now. */
+  async function endWeeks(env, { who = null, now = Date.now() } = {}) {
+    const list = who ? pick(await radiators(env, { fresh: true }), who) : await radiators(env);
+    const done = [], failed = [];
+    let sent = 0;
+    for (const x of list) {
+      const w = await loadWeek(env, x.id);
+      if (!w || (!who && w.until > now)) continue;
+      if (holds(x.id, w.back)) { await saveWeek(env, x.id, null); done.push(x.name); continue; }
+      if (!who && (!x.online || w.next > now || sent >= 4)) continue; // once it's back, or at a later run
+      if (sent++) await sleep(gap);
+      const later = { until: Math.min(w.until, now), back: w.back, tries: (w.tries || 0) + 1, next: now + Math.min(2 ** (w.tries || 0) * 4 * 60e3, 6 * 3600e3) };
+      try {
+        const { kept } = await putWeek(env, x, () => w.back);
+        await saveWeek(env, x.id, kept ? null : later); // not shown yet: looked at again, and sent again if need be
+        done.push(x.name);
+      } catch (e) {
+        failed.push({ name: x.name, error: e.message });
+        if (!who) await saveWeek(env, x.id, later);
+      }
+    }
+    return { done, failed };
+  }
+
+  /** The radiators with their temporary schedules (for the panel and Claude). */
+  const withTemps = async (env, list, now = Date.now()) => Promise.all(list.map(async (x) => {
+    const w = await tempWeek(env, x.id);
+    return w ? { ...x, temp: { leftMs: Math.max(0, w.until - now), back: Object.fromEntries(DAYS.map((d) => [d, parseDay(w.back[d])])) } } : x;
+  }));
+
   /** Replace some days of one radiator's schedule, or several radiators'; read it back to be sure it was kept. */
-  async function changeSchedule(env, who, days, periods) {
+  async function changeSchedule(env, who, days, periods, minutes) {
+    if (minutes != null && Number(minutes) === 0) {
+      const r = await endWeeks(env, { who });
+      const lines = [...(r.done.length ? [`Back on the usual schedule: ${r.done.join(', ')}.`] : []), ...r.failed.map((f) => `${f.name}: not changed. ${f.error}`)];
+      return { text: lines.join('\n') || 'No temporary schedule there.', isError: !r.done.length && r.failed.length > 0 };
+    }
     const which = daysFor(days);
     dayCode(periods, 12); // refuse a bad request before touching anything
     const targets = pick(await radiators(env, { fresh: true }), who); // fresh: someone may just have changed it in the app
@@ -808,10 +887,12 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
     for (const [i, r] of targets.entries()) {
       if (i) await sleep(gap);
       try {
-        const { before, after, kept } = await putWeek(env, r, (slots) => Object.fromEntries(which.map((d) => [d, dayCode(periods, slots)])));
+        const { before, after, kept } = await useWeek(env, r, (slots) => Object.fromEntries(which.map((d) => [d, dayCode(periods, slots)])), minutes);
+        const temp = await loadWeek(env, r.id);
         ok++;
         lines.push(`${r.name}: ${kept ? 'schedule changed, and eWeLink shows the new one.' : 'eWeLink took the change but doesn\'t show it yet. Read the schedule again in a minute to be sure.'}`,
           `  Before: ${weekWords(before)}`, `  Now: ${weekWords(after)}`,
+          ...(temp ? [`  This is temporary: in ${leftWords(temp.until - Date.now())} its usual schedule comes back by itself (${weekWords(temp.back)}).`] : []),
           ...(r.mode === 'schedule' ? [] : [`  It isn't following its schedule at the moment (it's ${r.mode === 'off' ? 'off' : 'on manual'}).`]));
       } catch (e) {
         if (e instanceof Problem && e.status === 503) throw e;
@@ -1051,17 +1132,20 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
   // --- MCP (Streamable HTTP, without sessions: every call stands alone) ---
   async function tool(env, name, args) {
     if (name === 'list_radiators') {
-      const list = await withBoosts(env, await radiators(env));
+      const list = await withTemps(env, await withBoosts(env, await radiators(env)));
       const boiler = await boilerStatus(env);
       if (!list.length) return 'eWeLink didn\'t list any radiator valves on this account. (A free eWeLink developer app may not be allowed to see them: the relay\'s setup page shows what eWeLink did list.)';
       return [...(boiler.enabled ? [boiler.words] : []), ...list.map(describe)].join('\n');
     }
     if (name === 'get_radiator_schedule') {
       const targets = pick(await radiators(env, { fresh: true }), args.radiator);
-      return targets.map((x) => `${x.name} (${x.mode === 'schedule' ? 'following it' : `not following it: ${x.mode}`}): ${weekWords(cached.weeks.get(x.id))}`).join('\n');
+      return (await Promise.all(targets.map(async (x) => {
+        const w = await tempWeek(env, x.id);
+        return `${x.name} (${x.mode === 'schedule' ? 'following it' : `not following it: ${x.mode}`}): ${weekWords(cached.weeks.get(x.id))}${w ? `\n  That is temporary, for ${leftWords(w.until - Date.now())} more. Its usual schedule: ${weekWords(w.back)}` : ''}`;
+      }))).join('\n');
     }
     if (name === 'get_heating_history') return history(env, args);
-    if (name === 'set_radiator_schedule') return changeSchedule(env, args.radiator, args.days, args.periods);
+    if (name === 'set_radiator_schedule') return changeSchedule(env, args.radiator, args.days, args.periods, args.minutes);
     if (name === 'boost_radiator') {
       const end = Number(args.minutes) === 0;
       const r = end ? await endBoosts(env, { who: args.radiator }) : await boost(env, args.radiator, args);
@@ -1136,7 +1220,7 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
       const url = new URL(req.url);
       const answer = async (more = {}) => json({
         version: VERSION, ...more, at: cached?.at ?? Date.now(), boiler: await boilerStatus(env),
-        radiators: (await withBoosts(env, cached?.list ?? [])).map((x) => {
+        radiators: (await withTemps(env, await withBoosts(env, cached?.list ?? []))).map((x) => {
           const w = cached.weeks.get(x.id);
           return { ...x, week: Object.fromEntries(DAYS.map((d) => [d, parseDay(w?.[d])])) };
         }),
@@ -1150,16 +1234,16 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
       if (req.method === 'POST') {
         let body;
         try { body = await req.json(); } catch { throw new Problem(400, 'The request wasn\'t JSON.'); }
-        // One of: { week }, { boost: { temperature, minutes } }, { boost: null } (end it), { temperature } or { mode }.
+        // One of: { week }, { week, minutes } (then the usual one comes back), { week: null } (bring it back now), { boost: { temperature, minutes } }, { boost: null } (end it), { temperature } or { mode }.
         if (body?.week) {
           const [x, ...more] = pick(await radiators(env, { fresh: true }), body.radiator); // fresh: it may just have been changed in the app
           if (more.length) throw new Problem(400, 'Change one radiator\'s schedule at a time.');
           weekCodes(body.week, 12); // refuse a bad request before touching anything
-          const { kept } = await putWeek(env, x, (slots) => weekCodes(body.week, slots));
+          const { kept } = await useWeek(env, x, (slots) => weekCodes(body.week, slots), body.minutes);
           return await answer({ done: [x.name], failed: [], kept });
         }
-        const ending = body && 'boost' in body && !body.boost;
-        const r = ending ? await endBoosts(env, { who: body.radiator })
+        const usual = body && 'week' in body, ending = usual || (body && 'boost' in body && !body.boost);
+        const r = usual ? await endWeeks(env, { who: body.radiator }) : ending ? await endBoosts(env, { who: body.radiator })
           : body?.boost ? await boost(env, body.radiator, body.boost)
             : await set(env, body?.radiator, { temperature: body?.temperature, mode: body?.mode });
         if (!r.done.length && (r.failed.length || !ending)) throw new Problem(502, r.failed[0]?.error || 'Nothing was changed.');
@@ -1384,6 +1468,7 @@ ${await boilerSection(env, origin, key)}
         } finally {
           // After the boiler rule, so both use the same reading of the valves (eWeLink's calls are counted).
           try { await endBoosts(env); } catch { /* tried again at the next run */ }
+          try { await endWeeks(env); } catch { /* and so is this */ }
         }
       })();
       ctx?.waitUntil?.(job);

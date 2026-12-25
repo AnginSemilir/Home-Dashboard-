@@ -31,6 +31,7 @@ const DIAL_MIN = 10, DIAL_MAX = 25, DIAL_STEPS = (DIAL_MAX - DIAL_MIN) * 2;
 const SEND_AFTER = 1300; // ms after the dial last moved: turning it makes one change
 const NEEDS = '1.4.0'; // the relay version with boosts, schedules and the heating log
 const KEEPS = '1.5.0'; // the one where a room not in use goes back to that after a boost, for up to 90 days (not 14)
+const TEMPS = '1.7.0'; // the one with a schedule for a while
 export const IDLE_CLOSE = 3 * 60e3;
 
 const andList = (names) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);
@@ -79,6 +80,9 @@ export class HeatingScreen {
 
   /** Can a room not in use be boosted for an hour without losing that? */
   get keeps() { return atLeast(this.api.data()?.version, KEEPS); }
+
+  /** Can a room have a schedule for a while? */
+  get temps() { return atLeast(this.api.data()?.version, TEMPS); }
 
   get costing() { return this.full && !this.api.alone; }
 
@@ -160,6 +164,25 @@ export class HeatingScreen {
   }
 
   get mostDays() { return this.keeps ? 90 : 14; }
+
+  minutesTo(until) { return clamp(Math.ceil((until - Date.now()) / 60e3), 5, 90 * 1440); }
+
+  /** Keep a schedule until the start of a day; the usual one then comes back by itself. */
+  keepWeekUntil(r, week, until) {
+    const old = r.week, was = r.temp, when = dateWords(until, this.tz);
+    this.edit = null;
+    return this.send([r], { week, minutes: this.minutesTo(until) }, { week: { ...old, ...week }, temp: { until, back: was?.back || old } },
+      (got) => (got.kept ? `${r.name}: temporary schedule until ${when}` : `${r.name}: eWeLink took the temporary schedule but doesn't show it yet. Check it in a minute.`),
+      { label: 'Undo', fn: () => { const x = this.room(r.id); if (x && was) this.keepWeekUntil(x, old, was.until); else if (x) this.endTemp(x, false); } });
+  }
+
+  /** Back to the usual schedule now. */
+  endTemp(r, undo = true) {
+    const { week, temp } = r;
+    this.edit = null;
+    return this.send([r], { week: null }, { week: temp?.back || week, temp: null }, `${r.name}: back to its usual schedule`,
+      undo && temp?.until - Date.now() > 10 * 60e3 ? { label: 'Undo', fn: () => { const x = this.room(r.id); if (x) this.keepWeekUntil(x, week, temp.until); } } : null);
+  }
 
   setMode(rooms, mode) {
     return this.send(rooms, { mode }, { mode, boost: null },
@@ -379,7 +402,8 @@ export class HeatingScreen {
       h('p', { class: 'rm-says' }, this.says(r, now, target, turning, keep)),
       chips,
       h('div', { class: 'rm-modes' }, mode('schedule', 'clock', r.mode === 'schedule' && !turning ? 'On schedule' : 'Back to schedule'), mode('off', 'power', r.mode === 'off' ? 'Off' : 'Turn off'),
-        this.full ? h('button', { class: `hs-btn wide${r.boost?.away && !turning ? ' on' : ''}`, type: 'button', disabled: !usable, onclick: () => this.askUnused(r) }, icon('away'), r.boost?.away || r.boost?.then ? 'Change dates' : 'Not in use') : null),
+        this.full ? h('button', { class: `hs-btn wide${r.boost?.away && !turning ? ' on' : ''}`, type: 'button', disabled: !usable, onclick: () => this.askUnused(r) }, icon('away'), r.boost?.away || r.boost?.then ? 'Change dates' : 'Not in use') : null,
+        this.temps && r.week ? h('button', { class: `hs-btn wide${r.temp ? ' on' : ''}`, type: 'button', disabled: !usable, onclick: () => this.askWeek(r) }, icon('calendar'), 'Temporary schedule') : null),
       cost && cost[1].days ? h('p', { class: 'rm-cost' }, `About ${money(cost[0].rooms[r.id]?.pence ?? 0)} today${cost[1].days > 1 ? ` and ${money(cost[1].rooms[r.id]?.pence ?? 0)} over ${cost[1].days} days` : ''}`) : null);
   }
 
@@ -398,7 +422,9 @@ export class HeatingScreen {
     if (r.boost) return `${deg(r.boost.c)} for another ${leftText(r.boost.until - now)}, then ${{ schedule: 'back to its schedule', off: 'off again' }[r.boost.back] || 'back to what it was'}.${baby}`;
     if (r.mode === 'off') return 'Off. It only opens to keep the room from freezing.';
     if (r.mode === 'manual') return `Held at ${deg(r.targetC)} until you change it.${baby}`;
-    return `${next ? `Next change: ${deg(next.c)} at ${whenWords(next.at, now, this.tz)}.` : `Its schedule is ${deg(target)} all week.`}${baby}`;
+    // Once a temporary schedule has ended, the next change is the usual one's.
+    const until = r.temp?.until > now ? ` Temporary schedule until ${dateWords(r.temp.until, this.tz)}.` : '';
+    return `${next && !(until && next.at >= r.temp.until) ? `Next change: ${deg(next.c)} at ${whenWords(next.at, now, this.tz)}.` : until ? `${deg(target)} for now.` : `Its schedule is ${deg(target)} all week.`}${until}${baby}`;
   }
 
   stepped(r, by, now) {
@@ -500,11 +526,27 @@ export class HeatingScreen {
         stepper('Starts', clock(p.at), earlier, later, !!earlier && e.i > 0, !!later && e.i > 0),
         h('button', { class: 'hs-btn', type: 'button', disabled: !split, onclick: () => put(split, e.i + 1) }, icon('plus'), 'Add a change'),
         h('button', { class: 'hs-btn', type: 'button', disabled: e.day.length < 2, onclick: () => put(removePeriod(e.day, e.i), Math.max(0, e.i - 1)) }, icon('close'), 'Remove')),
-      h('div', { class: 'ed-save' },
-        h('span', { class: 'ed-says' }, isNursery(r.name) && p.c > NURSERY_MAX ? 'A baby\'s room is best between 16° and 20°.' : save ? '' : 'Tap a stretch to change it, or drag where it starts.'),
-        ...(save ? [h('button', { class: 'hs-btn', type: 'button', onclick: () => { this.edit = null; this.render(); } }, 'Discard'), h('button', { class: 'hs-btn go', type: 'button', disabled: !r.online || r.busy, onclick: () => this.saveWeek(r) }, 'Save schedule')] : [])));
-    return h('section', { class: `rm-week${r.busy ? ' busy' : ''}` },
+      this.drawSave(r, now, save, isNursery(r.name) && p.c > NURSERY_MAX ? 'A baby\'s room is best between 16° and 20°.' : ''));
+    // On a phone the line below the week that says this is off the screen while the days are changed.
+    const until = r.temp ? (r.temp.until > now ? r.temp.until : null) : e.until;
+    return h('section', { class: `rm-week${r.busy ? ' busy' : ''}` }, until ? h('p', { class: 'rm-temp', 'aria-hidden': 'true' }, icon('calendar'), `Temporary until ${dateWords(until, this.tz)}`) : null,
       h('div', { class: 'wk' }, h('div', { class: 'hr-hours', 'aria-hidden': 'true' }, ...[0, 6, 12, 18, 24].map((x) => h('span', { style: { left: pct(x / 24) } }, `${String(x).padStart(2, '0')}:00`))), ...rows), editor);
+  }
+
+  /** Below the week: save it for good or until a day, or what a temporary schedule is up to. */
+  drawSave(r, now, changed, warning) {
+    const until = r.temp ? (r.temp.until > now ? r.temp.until : null) : this.edit.until;
+    const when = until && dateWords(until, this.tz), off = !r.online || !!r.busy;
+    const button = (label, onclick, { go = false, disabled = off } = {}) => h('button', { class: `hs-btn${go ? ' go' : ''}`, type: 'button', disabled, onclick }, label);
+    const drop = () => { this.edit = null; this.render(); };
+    const says = warning || (changed ? '' : r.temp ? (when ? `Temporary until ${when}, then its usual schedule.` : 'Its usual schedule is on its way back.')
+      : when ? `Until ${when}. Now change its times.` : 'Tap a stretch to change it, or drag where it starts.');
+    return h('div', { class: 'ed-save' }, h('span', { class: 'ed-says' }, says),
+      ...(changed ? [button('Discard', drop, { disabled: false }),
+        when ? null : this.temps && !r.temp ? button('Save until…', () => this.askWeek(r)) : null,
+        button(when ? `Save until ${when}` : 'Save schedule', () => (when && !r.temp ? this.keepWeekUntil(r, this.toSave(), until) : this.saveWeek(r)), { go: true })]
+        : r.temp ? [when ? button('Change date', () => this.askWeek(r)) : null, button(when ? 'End now' : 'Try now', () => this.endTemp(r))]
+          : when ? [button('Cancel', drop, { disabled: false })] : []));
   }
 
   drawEditDay(d, day, { now, on, linked }) {
@@ -554,13 +596,14 @@ export class HeatingScreen {
   }
 
   saveWeek(r) {
-    const days = this.toSave(), names = DAYS.filter((d) => days[d]), old = r.week;
+    // A temporary schedule whose time is up: what's changed is the usual one.
+    const days = this.toSave(), names = DAYS.filter((d) => days[d]), temp = r.temp?.until > Date.now(), old = r.temp && !temp ? r.temp.back : r.week;
     if (!names.length) return;
     this.edit = null;
     const which = names.length === 7 ? 'every day' : names.length === 5 && !days.sat && !days.sun ? 'Monday to Friday' : names.length === 2 && days.sat && days.sun ? 'the weekend' : andList(names.map((d) => DAY_NAME[d]));
     const before = Object.fromEntries(names.map((d) => [d, old[d]]));
     this.send([r], { week: days }, { week: { ...old, ...days } },
-      (got) => (got.kept ? `${r.name}: new schedule saved for ${which}` : `${r.name}: eWeLink took the new schedule but doesn't show it yet. Check it in a minute.`),
+      (got) => (got.kept ? `${r.name}: ${temp ? 'temporary' : 'new'} schedule saved for ${which}` : `${r.name}: eWeLink took the new schedule but doesn't show it yet. Check it in a minute.`),
       { label: 'Undo', fn: () => { const x = this.room(r.id); if (x) this.send([x], { week: before }, { week: { ...x.week, ...before } }, `${r.name}: old schedule put back`); } });
   }
 
@@ -621,6 +664,7 @@ export class HeatingScreen {
     const close = h('button', { class: 'sh-close', type: 'button', 'aria-label': 'Close', onclick: () => this.ask(null) }, icon('close'));
     if (a.kind === 'sizes') { this.sheet.replaceChildren(this.drawSizes(close)); return; }
     if (a.kind === 'unused') { this.sheet.replaceChildren(this.drawUnused(a, set, close, now)); return; }
+    if (a.kind === 'week') { this.sheet.replaceChildren(this.drawFor(a, set, close, now)); return; }
     const online = this.rooms().filter((r) => r.online);
     const away = a.kind === 'away';
     // A room that isn't in use is left as it is, unless the house is away for longer.
@@ -653,26 +697,59 @@ export class HeatingScreen {
   }
 
   /** One room that won't be used for a while. Opened again, it starts from what was chosen. */
+  /** How many days from today `until` is. */
+  daysTo(until) { return Math.max(1, Math.round((startOfDay(until, this.tz) - startOfDay(Date.now(), this.tz)) / 864e5)); }
+
   askUnused(r) {
     this.drop();
-    const b = r.boost?.away ? r.boost : r.boost?.then, now = Date.now();
-    const days = b ? Math.max(1, Math.round((startOfDay(b.until, this.tz) - startOfDay(now, this.tz)) / 864e5)) : 7;
+    const b = r.boost?.away ? r.boost : r.boost?.then;
+    const days = b ? this.daysTo(b.until) : 7;
     this.ask({ kind: 'unused', id: r.id, c: b ? clamp(b.c, 8, 18) : 12, days: Math.min(days, this.mostDays) });
   }
 
   drawUnused(a, set, close, now) {
     const r = this.room(a.id), most = this.mostDays;
     const until = startOfDay(now, this.tz, a.days);
-    const chips = [[3, '3 days'], [7, '1 week'], [14, '2 weeks'], [28, '4 weeks']].filter(([d]) => d <= most);
     return h('div', { class: 'sh-card', role: 'dialog', 'aria-label': `${r.name} not in use` }, close,
       h('h2', {}, `${r.name} isn't in use`),
       h('p', {}, 'It holds this temperature, then goes back to its schedule by itself.'),
       this.drawTemp(a.c, 8, 18, set),
-      h('div', { class: 'ed-step sh-until', role: 'group', 'aria-label': 'Back in use on' }, h('span', { class: 'ed-what' }, 'Until'),
-        h('button', { type: 'button', 'aria-label': 'A day earlier', disabled: a.days <= 1, onclick: () => set({ days: a.days - 1 }) }), h('b', {}, dateWords(until, this.tz)),
-        h('button', { type: 'button', class: 'more', 'aria-label': 'A day later', disabled: a.days >= most, onclick: () => set({ days: a.days + 1 }) })),
-      h('div', { class: 'keep-chips' }, ...chips.map(([d, label]) => h('button', { class: `hs-chip${a.days === d ? ' on' : ''}`, type: 'button', 'aria-pressed': String(a.days === d), onclick: () => set({ days: d }) }, label))),
+      ...this.drawUntil('Back in use on', a.days, most, until, set),
       h('button', { class: 'hs-btn go', type: 'button', disabled: !r.online, onclick: () => { this.ask(null); this.unuse(r, a.c, a.days); } }, `Keep at ${deg(a.c)} until ${dateWords(until, this.tz)}`));
+  }
+
+  /** Which day something ends: a day at a time, or in one tap. */
+  drawUntil(label, days, most, until, set) {
+    const chips = [[3, '3 days'], [7, '1 week'], [14, '2 weeks'], [28, '4 weeks']].filter(([d]) => d <= most);
+    return [h('div', { class: 'ed-step sh-until', role: 'group', 'aria-label': label }, h('span', { class: 'ed-what' }, 'Until'),
+      h('button', { type: 'button', 'aria-label': 'A day earlier', disabled: days <= 1, onclick: () => set({ days: days - 1 }) }), h('b', {}, dateWords(until, this.tz)),
+      h('button', { type: 'button', class: 'more', 'aria-label': 'A day later', disabled: days >= most, onclick: () => set({ days: days + 1 }) })),
+    h('div', { class: 'keep-chips' }, ...chips.map(([d, words]) => h('button', { class: `hs-chip${days === d ? ' on' : ''}`, type: 'button', 'aria-pressed': String(days === d), onclick: () => set({ days: d }) }, words)))];
+  }
+
+  /** A schedule for a while: until which day? */
+  askWeek(r) {
+    this.drop();
+    const until = r.temp?.until > Date.now() ? r.temp.until : this.edit?.id === r.id ? this.edit.until : null;
+    this.ask({ kind: 'week', id: r.id, days: until ? Math.min(this.daysTo(until), 90) : 7 });
+  }
+
+  drawFor(a, set, close, now) {
+    const r = this.room(a.id), until = startOfDay(now, this.tz, a.days), when = dateWords(until, this.tz);
+    const changed = this.changed();
+    const go = () => {
+      this.ask(null);
+      if (r.temp || changed) return this.keepWeekUntil(r, r.temp ? { ...r.week, ...this.toSave() } : this.toSave(), until);
+      // Which day comes first; then its times.
+      this.edit = { ...this.edit, until };
+      this.render();
+      this.body.querySelector('.rm-week')?.scrollIntoView({ block: 'start' });
+    };
+    return h('div', { class: 'sh-card', role: 'dialog', 'aria-label': `${r.name}: temporary schedule` }, close,
+      h('h2', {}, r.temp ? 'Temporary schedule' : changed ? 'Save it until when?' : `${r.name}: temporary schedule`),
+      h('p', {}, r.temp || changed ? 'Its usual schedule comes back by itself at the start of that day.' : 'Different times for a while. Its usual schedule comes back by itself at the start of the day you choose.'),
+      ...this.drawUntil('Usual schedule back on', a.days, 90, until, set),
+      h('button', { class: 'hs-btn go', type: 'button', disabled: !r.online, onclick: go }, r.temp ? `Keep it until ${when}` : changed ? `Save until ${when}` : 'Next: choose its times'));
   }
 
   drawSizes(close) {

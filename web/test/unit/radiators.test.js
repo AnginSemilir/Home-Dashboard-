@@ -42,8 +42,8 @@ test('the relay\'s answer is checked: wrong types are dropped or made safe', () 
     { name: 'no id' }, null, { id: 7 },
   ]);
   assert.deepEqual(got, [
-    { id: 'a', name: 'Lounge', online: true, tempC: 19.5, targetC: 21, manualC: null, mode: 'manual', heating: true, battery: 80, week: null, boost: null },
-    { id: 'b', name: 'b', online: true, tempC: null, targetC: null, manualC: null, mode: 'unknown', heating: false, battery: null, week: null, boost: null },
+    { id: 'a', name: 'Lounge', online: true, tempC: 19.5, targetC: 21, manualC: null, mode: 'manual', heating: true, battery: 80, week: null, boost: null, temp: null },
+    { id: 'b', name: 'b', online: true, tempC: null, targetC: null, manualC: null, mode: 'unknown', heating: false, battery: null, week: null, boost: null, temp: null },
   ]);
 });
 

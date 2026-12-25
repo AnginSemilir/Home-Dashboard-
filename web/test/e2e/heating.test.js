@@ -356,9 +356,72 @@ test('a room not in use: held low until a day, left out of Boost all, and booste
   await ctx.close();
 });
 
+test('a temporary schedule: which day it ends, its times, and the usual one back on that day or sooner', async () => {
+  const { ctx, page, calls, problems } = await openHeating({ house: true });
+  const says = (text) => page.locator('.ed-says', { hasText: text }).waitFor();
+  await page.locator('.hr-row[data-id="h-living"] .hr-id').click();
+  const usual = await page.locator('.wk-day[data-day="mon"] .blk').evaluateAll((els) => els.map((el) => el.getAttribute('aria-label')));
+
+  // The day first, then its times. Nothing is sent before Save.
+  await page.getByRole('button', { name: 'Temporary schedule' }).click();
+  await page.getByRole('button', { name: '2 weeks' }).click();
+  await page.getByRole('button', { name: 'A day later' }).click();
+  await page.getByRole('button', { name: 'Next: choose its times' }).click();
+  await says('Until Sat 10 Oct. Now change its times.');
+  assert.equal(asked(calls).length, 0);
+  await page.locator('.wk-day.on .blk').nth(1).click();
+  await page.getByRole('button', { name: 'Temperature down' }).click();
+  await page.getByRole('button', { name: 'Save until Sat 10 Oct' }).click();
+  await toast(page, 'Living room: temporary schedule until Sat 10 Oct');
+  const { week, ...rest } = asked(calls).at(-1);
+  assert.deepEqual(rest, { radiator: 'h-living', minutes: 14 * 1440 + 14 * 60 + 19 }, 'to the start of that day');
+  assert.deepEqual(Object.keys(week), ['mon', 'tues', 'wed', 'thur', 'fri']);
+  await says('Temporary until Sat 10 Oct, then its usual schedule.');
+  await page.locator('.rm-says', { hasText: 'Temporary schedule until Sat 10 Oct.' }).waitFor();
+
+  // Changed while it's on: still temporary. Then a sooner day.
+  await page.getByRole('button', { name: 'Temperature down' }).click();
+  await page.getByRole('button', { name: 'Save until Sat 10 Oct' }).click();
+  await toast(page, 'Living room: temporary schedule saved for Monday to Friday');
+  assert.equal(asked(calls).at(-1).minutes, undefined, 'the relay keeps the day it ends');
+  await page.getByRole('button', { name: 'Change date' }).click();
+  await page.getByRole('button', { name: '3 days' }).click();
+  await page.getByRole('button', { name: 'Keep it until Mon 28 Sept' }).click();
+  await toast(page, 'Living room: temporary schedule until Mon 28 Sept');
+  assert.equal(asked(calls).at(-1).minutes, 2 * 1440 + 14 * 60 + 19);
+  await page.getByRole('button', { name: 'Back to all rooms' }).click();
+  await page.waitForFunction(() => document.querySelector('.hr-row[data-id="h-living"] .hr-state').textContent === 'Temporary until Mon 28 Sept');
+
+  // Ended early, undone, and ended again: the first usual schedule is what comes back.
+  await page.locator('.hr-row[data-id="h-living"] .hr-id').click();
+  await page.getByRole('button', { name: 'End now' }).click();
+  await toast(page, 'Living room: back to its usual schedule');
+  await page.locator('.toast button', { hasText: 'Undo' }).click();
+  await toast(page, 'Living room: temporary schedule until Mon 28 Sept');
+  await says('Temporary until Mon 28 Sept');
+  await page.getByRole('button', { name: 'End now' }).click();
+  await toast(page, 'Living room: back to its usual schedule');
+  await says('Tap a stretch to change it');
+  assert.deepEqual(asked(calls).at(-1), { radiator: 'h-living', week: null });
+  assert.deepEqual(await page.locator('.wk-day[data-day="mon"] .blk').evaluateAll((els) => els.map((el) => el.getAttribute('aria-label'))), usual);
+
+  // Or the times first, then until when; Undo puts the usual one straight back.
+  await page.locator('.wk-day.on .blk').nth(1).click();
+  await page.getByRole('button', { name: 'Temperature up' }).click();
+  await page.getByRole('button', { name: 'Save until…' }).click();
+  await page.getByRole('button', { name: 'Save until Fri 2 Oct' }).click();
+  await toast(page, 'Living room: temporary schedule until Fri 2 Oct');
+  await page.locator('.toast button', { hasText: 'Undo' }).click();
+  await toast(page, 'Living room: back to its usual schedule');
+  assert.deepEqual(asked(calls).at(-1), { radiator: 'h-living', week: null });
+  assert.deepEqual(problems, []);
+  await ctx.close();
+});
+
 test('a room not in use with version 1.4 of the relay: up to 14 days, and it can be ended from the list', async () => {
   const { ctx, page, calls, problems } = await openHeating({ house: true, relay14: true });
   await page.locator('.hr-row[data-id="h-spare"] .hr-id').click();
+  assert.equal(await page.getByRole('button', { name: 'Temporary schedule' }).count(), 0, 'that needs version 1.7');
   await page.getByRole('button', { name: 'Not in use' }).click();
   assert.equal(await page.getByRole('button', { name: '4 weeks' }).count(), 0);
   await page.getByRole('button', { name: '2 weeks' }).click();

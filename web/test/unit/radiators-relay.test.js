@@ -937,6 +937,135 @@ test('the panel reads and changes a week: only the days given, checked first, wi
   assert.deepEqual(weekCodes({ mon: day }, 6), { mon: '000000a0018600d204ec00a004ec00a004ec00a004ec00a0' });
 });
 
+const weeksKept = () => [...kv.m.keys()].filter((k) => k.startsWith('week:'));
+/** The temporary schedule's date comes, in a new worker that only knows what KV says. */
+const weekUp = async (id, more = {}) => {
+  await kv.put(`week:${id}`, JSON.stringify({ ...await kv.get(`week:${id}`, 'json'), until: Date.now() - 1, ...more }));
+  relay = makeRelay({ gap: 1 });
+};
+const EVEN = [{ at: 0, c: 17 }, { at: 480, c: 20 }], EVEN_CODE = '000000aa01e000c801e000c801e000c801e000c801e000c8';
+
+test('a temporary schedule: the usual one is kept, shown with the time left, and put back by the trigger', async () => {
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  fakeValves();
+  const id = 'a4c138trv2', all = Object.fromEntries(DAYS.map((d) => [d, EVEN]));
+  let j = await (await post({ radiator: id, week: all, minutes: 3 * 1440 })).json();
+  let k = j.radiators.find((x) => x.id === id);
+  assert.equal(j.kept, true);
+  assert.deepEqual(k.week.sat, EVEN);
+  assert.deepEqual(k.temp.back.sat, [{ at: 0, c: 16 }, { at: 420, c: 19 }, { at: 1380, c: 16 }]);
+  assert.ok(k.temp.leftMs > 3 * DAY - 60e3 && k.temp.leftMs <= 3 * DAY);
+  assert.equal(posted().at(-1).params.tues.slice(0, 16), EVEN_CODE.slice(0, 16));
+  assert.ok(j.radiators.filter((x) => x.id !== id).every((x) => !x.temp));
+  assert.deepEqual(weeksKept(), [`week:${id}`]);
+  assert.ok(puts.at(-1)[1].expirationTtl > 60 * 86400, 'kept long after its end, for a valve that is offline then');
+  assert.match((await callTool('list_radiators', {})).content[0].text, /Kitchen radiator: .*on a temporary schedule for 3 days more, then its usual one/);
+  assert.match((await callTool('get_radiator_schedule', { radiator: 'kitchen' })).content[0].text, /That is temporary, for 3 days more\. Its usual schedule: Mon, Tue, Wed, Thu, Fri: 00:00 16°, 07:00 19°/);
+
+  // Changed while it's on: still temporary, with the same end and the same usual schedule.
+  j = await (await post({ radiator: id, week: { sat: [{ at: 0, c: 18 }] } })).json();
+  k = j.radiators.find((x) => x.id === id);
+  assert.deepEqual([k.week.sat, k.week.mon], [[{ at: 0, c: 18 }], EVEN]);
+  assert.deepEqual(k.temp.back.sat, [{ at: 0, c: 16 }, { at: 420, c: 19 }, { at: 1380, c: 16 }]);
+  // A new date keeps the first usual one too.
+  j = await (await post({ radiator: id, week: k.week, minutes: 7 * 1440 })).json();
+  k = j.radiators.find((x) => x.id === id);
+  assert.ok(k.temp.leftMs > 6.9 * DAY);
+  assert.equal(k.temp.back.mon.length, 5);
+
+  // Not due: left alone. Due: put back, whatever the panel is doing.
+  let n = posted().length;
+  await relay.scheduled({}, env);
+  assert.equal(posted().length, n);
+  await weekUp(id);
+  await relay.scheduled({}, env);
+  assert.deepEqual(posted().at(-1), { type: 1, id, params: week() }, 'all seven days, and nothing about its mode');
+  assert.deepEqual(weeksKept(), []);
+  n = posted().length;
+  await relay.scheduled({}, env);
+  assert.equal(posted().length, n);
+  k = (await (await ask('/radiators?fresh')).json()).radiators.find((x) => x.id === id);
+  assert.equal(k.temp, undefined);
+});
+
+test('a temporary schedule ended early, by the panel or Claude; and one that never took doesn\'t undo later changes', async () => {
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  fakeValves();
+  const id = 'a4c138trv2';
+  await post({ radiator: id, week: { mon: EVEN }, minutes: 1440 });
+  let j = await (await post({ radiator: id, week: null })).json();
+  assert.deepEqual(j.done, ['Kitchen radiator']);
+  assert.deepEqual(posted().at(-1).params, week());
+  assert.equal(j.radiators.find((x) => x.id === id).temp, undefined);
+  assert.deepEqual(weeksKept(), []);
+
+  const periods = [{ start: '00:00', temperature: 15 }];
+  let res = await callTool('set_radiator_schedule', { radiator: 'kitchen', days: ['all'], periods, minutes: 2 * 1440 });
+  assert.match(res.content[0].text, /This is temporary: in 2 days its usual schedule comes back by itself \(Mon, Tue/);
+  res = await callTool('set_radiator_schedule', { radiator: 'kitchen', minutes: 0 });
+  assert.equal(res.content[0].text, 'Back on the usual schedule: Kitchen radiator.');
+  assert.deepEqual(posted().at(-1).params, week());
+  assert.equal((await callTool('set_radiator_schedule', { radiator: 'kitchen', minutes: 0 })).content[0].text, 'No temporary schedule there.');
+  assert.equal((await callTool('set_radiator_schedule', { radiator: 'kitchen' })).isError, true, 'days and periods are still needed');
+
+  // Refused before anything is touched.
+  let n = posted().length;
+  for (const minutes of [1, 91 * 1440, -5, 'soon']) assert.equal((await post({ radiator: id, week: { mon: EVEN }, minutes })).status, 400, String(minutes));
+  assert.deepEqual([posted().length, weeksKept()], [n, []]);
+
+  // The valve refuses it: the usual one is still there, so it isn't on a temporary one, and a later change is for good.
+  const ok = answers['/v2/device/thing/status'];
+  answers['/v2/device/thing/status'] = () => ({ error: 30022, msg: 'offline', data: {} });
+  assert.notEqual((await post({ radiator: id, week: { mon: EVEN }, minutes: 1440 })).status, 200);
+  answers['/v2/device/thing/status'] = ok;
+  j = await (await ask('/radiators?fresh')).json();
+  assert.equal(j.radiators.find((x) => x.id === id).temp, undefined);
+  await post({ radiator: id, week: { sun: EVEN } });
+  assert.deepEqual(weeksKept(), []);
+  n = posted().length;
+  await relay.scheduled({}, env);
+  assert.equal(posted().length, n);
+});
+
+test('a usual schedule the valve won\'t take back: tried again, less and less often, and not forgotten', async () => {
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  fakeValves();
+  const id = 'a4c138trv2', ok = answers['/v2/device/thing/status'];
+  await post({ radiator: id, week: { mon: EVEN }, minutes: 1440 });
+  answers['/v2/device/thing/status'] = () => ({ error: 30022, msg: 'offline', data: {} });
+  await weekUp(id);
+  await relay.scheduled({}, env);
+  let w = await kv.get(`week:${id}`, 'json');
+  assert.equal(w.tries, 1);
+  assert.ok(w.next > Date.now() + 3 * 60e3 && w.next < Date.now() + 5 * 60e3);
+  assert.deepEqual(w.back, week());
+  // The next run is too soon.
+  let n = posted().length;
+  await weekUp(id);
+  await relay.scheduled({}, env);
+  assert.equal(posted().length, n);
+  await weekUp(id, { tries: 20, next: 0 });
+  await relay.scheduled({}, env);
+  w = await kv.get(`week:${id}`, 'json');
+  assert.ok(w.next < Date.now() + 6.1 * 3600e3, 'at least four times a day');
+
+  // Changed for good while it waits: that's the usual schedule with the change, and nothing undoes it.
+  answers['/v2/device/thing/status'] = ok;
+  await weekUp(id);
+  const j = await (await post({ radiator: id, week: { sun: [{ at: 0, c: 18 }] } })).json();
+  assert.deepEqual([posted().at(-1).params.mon, posted().at(-1).params.sat], [WEEKDAY, WEEKEND]);
+  assert.deepEqual(j.radiators.find((x) => x.id === id).week.sun, [{ at: 0, c: 18 }]);
+  assert.deepEqual(weeksKept(), []);
+
+  // And when it takes it at last, it's done.
+  await post({ radiator: id, week: { mon: EVEN }, minutes: 1440 });
+  const usual = (await kv.get(`week:${id}`, 'json')).back;
+  await weekUp(id, { tries: 3, next: Date.now() - 1 });
+  await relay.scheduled({}, env);
+  assert.deepEqual(posted().at(-1).params, usual);
+  assert.deepEqual(weeksKept(), []);
+});
+
 test('the heating log: minutes by room and day, across midnight, from what was on at the last save; gaps don\'t count', () => {
   const at = Date.parse('2026-12-23T23:50:00Z');
   const list = [{ id: 'k', online: true, heating: true, tempC: 18.4 }, { id: 'l', online: true, heating: false, tempC: 20 }, { id: 'x', online: false, heating: true, tempC: 9 }];

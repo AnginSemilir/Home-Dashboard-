@@ -166,6 +166,7 @@
 /* ---------- One room: its week ---------- */
 .rm-week { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; gap: 0.9em; min-width: 0; min-height: 0; }
 .rm-week > .hs-empty { min-height: 0; }
+.rm-temp { display: none; }
 .wk { display: grid; grid-template-rows: auto repeat(7, minmax(2.6em, 1fr)); row-gap: 0.55em; min-height: 0; }
 .wk > .hr-hours { margin-left: 4.2em; }
 .wk-day { display: grid; grid-template-columns: 3.4em minmax(0, 1fr); column-gap: 0.8em; }
@@ -258,9 +259,15 @@
   .hr-row { grid-template-columns: minmax(0, 1fr) 3.4em 6.2em; padding: 0.7em 0; }
   .hr-row .day { grid-area: 2 / 1 / 3 / -1; height: 3.4em; }
   .hr-list { display: block; }
-  .hr-foot, .ed-top, .ed-row, .co-head, .co-how { flex-wrap: wrap; }
+  .hr-foot, .ed-top, .ed-row, .ed-save, .co-head, .co-how { flex-wrap: wrap; }
+  .ed-says { flex: 1 0 100%; }
+  .ed-says:empty { display: none; }
+  .ed-save .hs-btn { flex: 1 1 auto; }
   .rm-now, .co-main { margin-bottom: 1.6em; }
   .wk { grid-template-rows: auto repeat(7, 3.2em); }
+  .rm-week { grid-template-rows: none; }
+  .rm-temp { display: flex; align-items: center; justify-content: center; gap: 0.5em; margin: 0; padding-top: 0.3em; font-weight: 600; }
+  .rm-temp svg { width: 1.2em; height: 1.2em; }
   .co-row { grid-template-columns: 8em minmax(0, 1fr) 4em; }
   .co-more { display: none; }
   .sz-row { flex-wrap: wrap; padding: 0.6em 0; }
@@ -270,5 +277,8 @@
   .sh-card { grid-template-columns: minmax(0, 1fr); padding: 1.5em 1em; }
   .sh-card .hs-chip { padding: 0 0.68em; }
   .sh-temp { gap: 0.6em; }
+  .sh-until { gap: 0.2em; }
+  .sh-until b { min-width: 5em; }
+  .sh-card > .go { min-width: min(17em, 100%); max-width: 100%; }
   .sh-temp b { min-width: 2.7em; font-size: 3.4em; }
 }

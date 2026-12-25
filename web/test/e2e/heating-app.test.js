@@ -75,6 +75,17 @@ test('boost, turn the dial and change a schedule; the phone\'s Back button goes 
   await page.getByRole('button', { name: 'Temperature down' }).tap();
   await page.getByRole('button', { name: 'Save schedule' }).tap();
   await toast(page, 'Spare bedroom: new schedule saved for Monday to Friday');
+  // A schedule for a while; the phone's Back closes its sheet, and the room stays.
+  await page.getByRole('button', { name: 'Temporary schedule' }).tap();
+  await page.locator('.sh-card').waitFor();
+  await page.goBack();
+  await page.locator('.hs-sheet').waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: 'Temperature down' }).tap();
+  await page.getByRole('button', { name: 'Save until…' }).tap();
+  await page.getByRole('button', { name: '3 days' }).tap();
+  await page.getByRole('button', { name: 'Save until Mon 28 Sept' }).tap();
+  await toast(page, 'Spare bedroom: temporary schedule until Mon 28 Sept');
+  assert.equal(asked(calls).at(-1).minutes, 2 * 1440 + 14 * 60 + 19);
   await page.getByRole('button', { name: 'Back to all rooms' }).tap(); // the app's own Back uses up the same step
   await page.locator('h1', { hasText: 'Heating' }).waitFor();
   await page.waitForFunction(() => !history.state?.depth);
@@ -226,6 +237,12 @@ test('it looks again each minute while it\'s on screen, says when it can\'t, and
     await page.getByRole('button', { name: 'Temperature up' }).tap();
     await fits('a room');
     await page.getByRole('button', { name: 'Discard' }).tap();
+    await page.getByRole('button', { name: 'Temporary schedule' }).tap();
+    await fits('a temporary schedule');
+    await page.getByRole('button', { name: 'Next: choose its times' }).tap();
+    await page.locator('.rm-temp', { hasText: 'Temporary until Fri 2 Oct' }).waitFor();
+    await fits('choosing its times');
+    await page.getByRole('button', { name: 'Cancel' }).tap();
     await page.getByRole('button', { name: 'Not in use' }).tap();
     await fits('not in use');
     await page.goBack();

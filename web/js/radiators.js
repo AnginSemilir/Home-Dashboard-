@@ -36,6 +36,12 @@ function cleanBoost(b, now) {
   return { c: b.c, until: now + b.leftMs, back: b.back in MODE_LABEL ? b.back : 'schedule', away: b.away ?? b.leftMs > 24 * 3600e3, then };
 }
 
+/** A schedule for a while: { until, back }, `back` being the usual week. `until` can be past: the valve hasn't gone back yet. */
+function cleanTemp(t, now) {
+  const back = cleanWeek(t?.back);
+  return back && num(t.leftMs) != null ? { until: now + t.leftMs, back } : null;
+}
+
 /** Keep only what the panel shows, as the right types (the relay's answer is checked, not trusted). */
 export function cleanList(list, now = Date.now()) {
   if (!Array.isArray(list)) throw new Error('The relay sent something that isn\'t a list of radiators');
@@ -52,6 +58,7 @@ export function cleanList(list, now = Date.now()) {
     week: cleanWeek(r.week),
     // Time left, not an end time, so a tablet clock that's wrong doesn't matter.
     boost: cleanBoost(r.boost, now),
+    temp: cleanTemp(r.temp, now),
   }));
 }
 
@@ -95,7 +102,8 @@ export class Radiators {
 
   /**
    * Change one radiator (or 'all'): `{ temperature }` (held until changed), `{ mode }`, `{ boost: { temperature, minutes } }`,
-   * `{ boost: null }` (end it) or `{ week }` (only the days in it). Several valves, or a week the relay checks was kept,
+   * `{ boost: null }` (end it), `{ week }` (only the days in it), `{ week, minutes }` (then the usual one comes back) or
+   * `{ week: null }` (bring the usual one back now). Several valves, or a week the relay checks was kept,
    * can take a while: the valves run on batteries and wake now and then.
    */
   async set(id, change) {
