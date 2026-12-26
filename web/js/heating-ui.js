@@ -239,8 +239,9 @@ export class HeatingScreen {
       ...(inRoom || !this.full ? [] : [
         this.costing && !this.api.alone ? h('div', { class: 'hs-segs', role: 'group', 'aria-label': 'Show' },
           ...(this.api.plan?.() ? [tab('rooms', 'Rooms', 'list'), tab('rooms', 'Floor plan', 'plan')] : [tab('rooms', 'Rooms')]), tab('costs', 'Costs')) : '',
-        h('button', { class: 'hs-btn', type: 'button', onclick: () => this.ask({ kind: 'boost', c: 21, min: 60 }) }, icon('flame'), 'Boost all'),
-        h('button', { class: 'hs-btn', type: 'button', onclick: () => this.ask({ kind: 'away', c: 14, min: 2880 }) }, icon('away'), 'Away'),
+        h('div', { class: 'hs-acts' },
+          h('button', { class: 'hs-btn', type: 'button', onclick: () => this.ask({ kind: 'boost', c: 21, min: 60 }) }, icon('flame'), 'Boost all'),
+          h('button', { class: 'hs-btn', type: 'button', onclick: () => this.ask({ kind: 'away', c: 14, min: 2880 }) }, icon('away'), 'Away')),
       ]));
   }
 
@@ -325,7 +326,7 @@ export class HeatingScreen {
     // Rooms not in use stay that way.
     const off = rooms.filter((r) => r.online && (r.boost ? !r.boost.away && !r.boost.then : r.mode === 'manual'));
     return h('footer', { class: 'hr-foot' }, key,
-      c ? h('div', { class: 'hr-total' }, `About ${money(c.pence)} ${key ? 'of heating' : 'for every room'} so far today`) : h('span'),
+      c ? h('div', { class: 'hr-total' }, `About ${money(c.pence)} ${key || this.api.alone ? 'of heating' : 'for all rooms'} so far today`) : h('span'),
       this.full && (off.length > 1 || off.some((r) => !r.boost)) ? h('button', { class: 'hs-btn', type: 'button', onclick: () => this.setMode(off, 'schedule') }, icon('clock'), off.length === 1 ? `Put ${off[0].name} back on schedule` : `Put ${off.length} rooms back on schedule`) : h('span'), ...(this.api.foot?.() || []));
   }
 

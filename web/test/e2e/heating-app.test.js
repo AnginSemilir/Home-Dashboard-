@@ -57,6 +57,20 @@ test('the panel shows a code for the phone, and the link in it opens the app con
   await ctx.close();
 });
 
+test('Boost all and Away stay on the heading\'s line, on narrow phones and with large text', async () => {
+  for (const [width, look] of [[412, {}], [384, {}], [360, {}], [360, { size: 'large' }], [320, {}]]) {
+    const { ctx, page } = await openPhone({ saved: true, look, viewport: { width, height: 740 } });
+    await page.locator('.hs-acts').waitFor();
+    const [h, boost, away] = await page.evaluate(() => ['.hs-head h1', '.hs-acts .hs-btn:first-child', '.hs-acts .hs-btn:last-child'].map((q) => {
+      const b = document.querySelector(q).getBoundingClientRect();
+      return { mid: b.y + b.height / 2, left: b.x, right: b.right };
+    }));
+    assert.ok(Math.abs(h.mid - boost.mid) < 6 && Math.abs(boost.mid - away.mid) < 1, `${width} ${look.size || ''}: ${JSON.stringify([h, boost, away])}`);
+    assert.ok(boost.right < away.left && away.right <= width, `${width}: side by side`);
+    await ctx.close();
+  }
+});
+
 test('the rooms on the floor plan: warm ones orange, a radiator that\'s on glows, and a tap opens the room', async () => {
   const { ctx, page, problems } = await openPhone({ saved: true, plan: housePlan() });
   const as = (name) => page.getByRole('group', { name: 'Show the rooms as' }).getByRole('button', { name });
