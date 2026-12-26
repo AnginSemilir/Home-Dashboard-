@@ -140,7 +140,17 @@
 /* On a dark screen the rooms are the bright thing, with dark words on them; on a light one they're washes. */
 :root { --fp-fill: 94%; --fp-ink: #0c0a08; --fp-wall: 24%; --fp-glow: #ffd591; --fp-hot: #fff6e2; --fp-hot-edge: #a92f00; --fp-rad: #43474e; --fp-rad-edge: #0a0b0d; }
 :root[data-theme="light"] { --fp-fill: 74%; --fp-ink: var(--text); --fp-wall: 46%; --fp-glow: #ff6a1f; --fp-hot: #d63f00; --fp-hot-edge: #ffffff; --fp-rad: #7b828d; --fp-rad-edge: #ffffff; }
-.fp { --fp-tall: max(24em, 100dvh - 18em); display: flex; gap: 1em; width: 100%; max-width: calc(var(--fp-tall) * var(--fp-ratio)); margin: 0 auto; }
+.fp { --fp-tall: max(24em, 100dvh - 18em); display: flex; gap: 1em; width: 100%; max-width: calc(var(--fp-tall) * var(--fp-ratio) + 1em); margin: 0 auto; }
+/* On the panel: as tall as the screen allows, with a room's dial beside it. */
+.hs-body.beside { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); gap: 2.4em; container-type: size; }
+.beside .fp { --fp-tall: calc(100cqh - 1.9em); }
+.fp-map { width: min(calc((100cqh - 1.9em) * var(--fp-ratio) + 1em), 60cqw); }
+.fp-side { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.fp-side .rm-now { flex: 1; width: 100%; max-width: 28em; margin: 0 auto; }
+.fp-side .hr-foot { flex-wrap: wrap; justify-content: center; gap: 0.4em 1.2em; min-height: 0; }
+.fp-side .hr-foot span:empty { display: none; }
+.fp-head { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 1em; }
+.fp-head h2 { margin: 0; font-size: 1.5em; font-weight: 680; letter-spacing: -0.015em; }
 .fp-col { min-width: 0; display: flex; flex-direction: column; justify-content: flex-end; }
 .fp-level { margin: 0; }
 .fp-level figcaption { padding: 0 0 0.35em 0.1em; color: var(--muted); font-size: max(11px, 0.85em); font-weight: 600; }
@@ -171,6 +181,9 @@
 .fp-label.none .fp-name { font-weight: 500; }
 .fp-temp { font-size: clamp(13px, 33cqw, 1.7em); font-weight: 680; letter-spacing: -0.03em; font-variant-numeric: tabular-nums; }
 .fp-note { max-width: 100cqw; font-size: clamp(10px, 17cqw, 0.82em); font-weight: 550; }
+.beside .fp-name { font-size: clamp(11px, 18cqw, 1.1em); }
+.beside .fp-temp { font-size: clamp(14px, 33cqw, 2.3em); }
+.beside .fp-note { font-size: clamp(11px, 17cqw, 1em); }
 .fp-label.busy { animation: hs-busy 1.1s ease-in-out infinite alternate; }
 .fp-key { margin-bottom: auto; padding-bottom: 1em; color: var(--muted); font-size: max(11px, 0.85em); font-variant-numeric: tabular-nums; }
 .fp-scale { height: 0.8em; border-radius: 4px; background: linear-gradient(90deg in oklab, color-mix(in srgb, var(--h-cold) var(--fp-fill), var(--bg)), color-mix(in srgb, var(--h-mild) var(--fp-fill), var(--bg)) 50%, color-mix(in srgb, var(--h-hot) var(--fp-fill), var(--bg)) 90%); }

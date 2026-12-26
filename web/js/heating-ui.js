@@ -75,6 +75,7 @@ export class HeatingScreen {
     this.edit = null; // its week being changed: { base, day (the changed one), key, i, scope }
     this.dial = null; // { id, c }: turned, not sent yet
     this.asking = null; // the open sheet: { kind, c, min }
+    this.chosen = null; // on the panel's floor plan: the room whose dial is beside it
   }
 
   get isOpen() { return !this.el.classList.contains('hidden'); }
@@ -215,7 +216,7 @@ export class HeatingScreen {
     this.note.classList.toggle('hidden', !why);
     this.note.replaceChildren(why || '');
     const top = this.body.scrollTop;
-    this.body.className = `hs-body v-${this.view}${this.view === 'rooms' && this.mapped ? ' as-plan' : ''}`;
+    this.body.className = `hs-body v-${this.view}${this.view === 'rooms' && this.mapped ? ` as-plan${this.api.alone ? '' : ' beside'}` : ''}`;
     this.body.replaceChildren(...this.drawBody(now, data));
     this.body.scrollTop = top;
     this.drawSheet(now);
@@ -229,11 +230,15 @@ export class HeatingScreen {
     const b = data?.boiler;
     const out = this.api.outside();
     const boiler = b?.enabled ? h('div', { class: `hs-boiler${b.calling ? ' on' : ''}`, role: 'status' }, b.calling ? icon('flame') : null, h('span', {}, boilerSays(b))) : h('div', { class: 'hs-boiler' });
-    const tab = (view, label) => h('button', { class: `hs-seg${this.view === view ? ' on' : ''}`, type: 'button', 'aria-pressed': String(this.view === view), onclick: () => this.go(view) }, label);
+    const tab = (view, label, layout = null) => {
+      const on = this.view === view && (!layout || (layout === 'plan') === this.mapped);
+      return h('button', { class: `hs-seg${on ? ' on' : ''}`, type: 'button', 'aria-pressed': String(on), onclick: () => { if (layout) this.setLayout(layout); this.go(view); } }, label);
+    };
     this.head.replaceChildren(back, h('h1', {}, inRoom ? this.room().name : 'Heating'), boiler,
       out != null ? h('div', { class: 'hs-out' }, `${Math.round(out)}° outside`) : '',
       ...(inRoom || !this.full ? [] : [
-        this.costing && !this.api.alone ? h('div', { class: 'hs-segs', role: 'group', 'aria-label': 'Show' }, tab('rooms', 'Rooms'), tab('costs', 'Costs')) : '',
+        this.costing && !this.api.alone ? h('div', { class: 'hs-segs', role: 'group', 'aria-label': 'Show' },
+          ...(this.api.plan?.() ? [tab('rooms', 'Rooms', 'list'), tab('rooms', 'Floor plan', 'plan')] : [tab('rooms', 'Rooms')]), tab('costs', 'Costs')) : '',
         h('button', { class: 'hs-btn', type: 'button', onclick: () => this.ask({ kind: 'boost', c: 21, min: 60 }) }, icon('flame'), 'Boost all'),
         h('button', { class: 'hs-btn', type: 'button', onclick: () => this.ask({ kind: 'away', c: 14, min: 2880 }) }, icon('away'), 'Away'),
       ]));
@@ -261,7 +266,13 @@ export class HeatingScreen {
       return [h('div', { class: 'hs-empty' }, this.api.status()?.error ? 'No radiators to show yet.' : data ? 'eWeLink didn\'t list any radiator valves. The relay\'s setup page shows what it did list.' : 'Asking eWeLink…')];
     }
     const c = this.costing ? this.cost('today', now) : null;
-    if (this.mapped) return [this.drawLayouts(), ...this.drawMap(rooms, now), this.drawFoot(rooms, c)];
+    if (this.mapped) {
+      const side = this.api.alone ? null : this.drawBeside(rooms, now);
+      const map = this.drawMap(rooms, now, side && this.chosen), foot = this.drawFoot(rooms, c);
+      const left = side && h('div', { class: 'fp-map' }, ...map);
+      left?.style.setProperty('--fp-ratio', map[0].style.getPropertyValue('--fp-ratio'));
+      return side ? [left, h('div', { class: 'fp-side' }, side, foot)] : [this.drawLayouts(), ...map, foot];
+    }
     const min = minuteOf(now, this.tz);
     const axis = h('div', { class: 'hr-axis', 'aria-hidden': 'true' }, h('div', { class: 'hr-hours' },
       ...[0, 3, 6, 9, 12, 15, 18, 21, 24].filter((x) => Math.abs(x * 60 - min) > 85).map((x) => h('span', { style: { left: pct(x / 24) } }, clock(x * 60).replace(/^00:00$/, x ? '24:00' : '00:00'))),
@@ -276,29 +287,45 @@ export class HeatingScreen {
 
   /** The switch at the top: a list, or the floor plan (if there is one). */
   drawLayouts() {
-    if (!this.api.plan?.()) return '';
+    if (!this.api.plan?.() || !this.api.alone) return ''; // (the panel has it in the bar along the top)
     const seg = (layout, label) => h('button', { class: `hs-seg${this.layout === layout ? ' on' : ''}`, type: 'button', 'aria-pressed': String(this.layout === layout), onclick: () => this.setLayout(layout) }, label);
     return h('div', { class: 'hs-segs hr-as', role: 'group', 'aria-label': 'Show the rooms as' }, seg('list', 'List'), seg('plan', 'Floor plan'));
   }
 
-  /** Every room on the floor plan, coloured by how warm it is; its radiator glows while it's on. */
-  drawMap(rooms, now) {
+  /** On the panel there's space for a room's dial beside the plan: the one tapped, or to begin with one that's warming up. */
+  drawBeside(rooms, now) {
+    const r = rooms.find((x) => x.id === this.chosen) || rooms.find((x) => x.online && x.heating && x.mode !== 'off') || rooms.find((x) => x.online) || rooms[0];
+    this.chosen = r.id;
+    const beside = this.drawDialSide(r, now);
+    beside.prepend(h('div', { class: 'fp-head' }, h('h2', {}, r.name), this.full && r.week ? h('button', { class: 'hs-btn', type: 'button', onclick: () => this.go('room', r.id) }, icon('clock'), 'Its schedule') : null));
+    return beside;
+  }
+
+  pickRoom(id) {
+    if (id !== this.chosen) { this.flush(); this.keep = null; }
+    this.chosen = id;
+    this.render();
+  }
+
+  /** Every room on the floor plan, coloured by how warm it is; its radiator glows while it's on. `chosen`: the one with its dial beside it. */
+  drawMap(rooms, now, chosen = null) {
     const on = Object.fromEntries(rooms.map((r) => {
       const state = stateOf(r, now, this.tz), hot = r.online && r.heating && r.mode !== 'off', c = r.online ? r.tempC : null;
       const note = !r.online ? 'Offline' : r.boost && !r.boost.away ? `Boost ${deg(r.boost.c)}` : r.boost?.away ? 'Not in use' : r.mode === 'off' ? 'Off' : r.mode === 'manual' ? `Held ${deg(r.targetC)}` : hot ? `To ${deg(targetOf(r, now, this.tz))}` : '';
-      return [r.id, { name: r.name, c, hot, note, busy: r.busy, says: `${r.name}: ${c == null ? 'temperature not known' : `${deg(c)} now`}. ${state.text}` }];
+      return [r.id, { name: r.name, c, hot, note, on: chosen ? r.id === chosen : null, busy: r.busy, says: `${r.name}: ${c == null ? 'temperature not known' : `${deg(c)} now`}. ${state.text}` }];
     }));
     const placed = new Set(this.api.plan().floors.flatMap((f) => f.rooms.map((r) => r.id))), rest = rooms.filter((r) => !placed.has(r.id));
     const mark = (cls, label) => h('span', {}, h('i', { class: cls }), label);
-    return [...drawPlan(this.api.plan(), on, (id) => this.go('room', id), [h('div', { class: 'fp-marks' }, mark('m-hot', 'Radiator on'), mark('m-rad', 'Radiator off'))]),
-      rest.length ? h('div', { class: 'fp-rest' }, h('span', {}, 'Not on the plan'), ...rest.map((r) => h('button', { class: 'hs-btn', type: 'button', onclick: () => this.go('room', r.id) }, `${r.name} ${deg(on[r.id].c)}`))) : ''];
+    const tap = (id) => (chosen ? this.pickRoom(id) : this.go('room', id));
+    return [...drawPlan(this.api.plan(), on, tap, [h('div', { class: 'fp-marks' }, mark('m-hot', 'Radiator on'), mark('m-rad', 'Radiator off'))]),
+      rest.length ? h('div', { class: 'fp-rest' }, h('span', {}, 'Not on the plan'), ...rest.map((r) => h('button', { class: 'hs-btn', type: 'button', onclick: () => tap(r.id) }, `${r.name} ${deg(on[r.id].c)}`))) : ''];
   }
 
   drawFoot(rooms, c, key = '') {
     // Rooms not in use stay that way.
     const off = rooms.filter((r) => r.online && (r.boost ? !r.boost.away && !r.boost.then : r.mode === 'manual'));
     return h('footer', { class: 'hr-foot' }, key,
-      c ? h('div', { class: 'hr-total' }, `About ${money(c.pence)} of heating so far today`) : h('span'),
+      c ? h('div', { class: 'hr-total' }, `About ${money(c.pence)} ${key ? 'of heating' : 'for every room'} so far today`) : h('span'),
       this.full && (off.length > 1 || off.some((r) => !r.boost)) ? h('button', { class: 'hs-btn', type: 'button', onclick: () => this.setMode(off, 'schedule') }, icon('clock'), off.length === 1 ? `Put ${off[0].name} back on schedule` : `Put ${off.length} rooms back on schedule`) : h('span'), ...(this.api.foot?.() || []));
   }
 
@@ -778,7 +805,8 @@ export class HeatingScreen {
     const go = () => {
       this.ask(null);
       if (r.temp || changed) return this.keepWeekUntil(r, r.temp ? { ...r.week, ...this.toSave() } : this.toSave(), until);
-      // Which day comes first; then its times.
+      // Which day comes first; then its times, in the room itself.
+      if (this.view !== 'room') this.go('room', r.id);
       this.edit = { ...this.edit, until };
       this.render();
       this.body.querySelector('.rm-week')?.scrollIntoView({ block: 'start' });

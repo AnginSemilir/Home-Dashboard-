@@ -5,7 +5,7 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { startBrowser, openPanel, NOW } from '../support/browser.js';
-import { fuseSettings } from '../support/mocks.js';
+import { fuseSettings, housePlan } from '../support/mocks.js';
 
 let env;
 before(async () => { env = await startBrowser(); });
@@ -52,6 +52,48 @@ test('the Heating button says what the boiler is doing and opens every room, wit
 
   await page.getByRole('button', { name: 'Back to the panel' }).click();
   assert.ok(await page.locator('#heating').isHidden());
+  assert.deepEqual(problems, []);
+  await ctx.close();
+});
+
+test('the floor plan has the chosen room\'s dial beside it, and the panel remembers it', async () => {
+  const { ctx, page, calls, problems } = await openHeating({ house: true, plan: housePlan() });
+  const show = (name) => page.getByRole('group', { name: 'Show' }).getByRole('button', { name });
+  await show('Floor plan').click();
+  await page.locator('.fp-head h2', { hasText: 'Kitchen' }).waitFor(); // it's warming up
+  assert.equal(await page.locator('button.fp-label').count(), 8);
+  // Everything is on the screen at once: the plan, the dial and its buttons.
+  assert.deepEqual(await page.evaluate(() => {
+    const body = document.querySelector('.hs-body').getBoundingClientRect();
+    return ['.fp-map', '.fp-side', '.rm-modes', '.hr-foot'].filter((q) => { const b = document.querySelector(q).getBoundingClientRect(); return b.top < body.top - 1 || b.bottom > body.bottom + 1 || b.right > body.right + 1; });
+  }), []);
+  await page.locator('.fp-label[data-id="h-nursery"]').click();
+  await page.locator('.fp-head h2', { hasText: 'Nursery' }).waitFor();
+  assert.equal(await page.locator('.fp-label[aria-pressed="true"]').getAttribute('data-id'), 'h-nursery');
+  await page.getByRole('button', { name: 'Nursery warmer' }).click();
+  // Another room straight after: the first one's change is still sent.
+  await page.locator('.fp-label[data-id="h-utility"]').click();
+  await toast(page, 'Nursery: 19.5°');
+  assert.equal(asked(calls).at(-1).radiator, 'h-nursery');
+  await page.locator('.fp-label[data-id="h-nursery"]', { hasText: 'Boost 19.5°' }).waitFor();
+
+  // A schedule is changed in the room itself; Back comes back to the plan.
+  await page.getByRole('button', { name: 'Temporary schedule' }).click();
+  await page.getByRole('button', { name: 'Next: choose its times' }).click();
+  await page.locator('h1', { hasText: 'Utility room' }).waitFor();
+  await page.locator('.ed-says', { hasText: 'Until Fri 2 Oct. Now change its times.' }).waitFor();
+  await page.getByRole('button', { name: 'Back to all rooms' }).click();
+  await page.getByRole('button', { name: 'Its schedule' }).click();
+  await page.locator('.wk-day').first().waitFor();
+  await page.getByRole('button', { name: 'Back to all rooms' }).click();
+  await show('Costs').click();
+  await page.locator('.co-row').first().waitFor();
+
+  await page.reload();
+  await page.locator('#dock .b-heat').click();
+  await page.locator('.fp-label').first().waitFor();
+  await show('Rooms').click();
+  await page.locator('.hr-row').first().waitFor();
   assert.deepEqual(problems, []);
   await ctx.close();
 });

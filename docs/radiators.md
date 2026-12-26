@@ -37,7 +37,7 @@ Boosts and temporary schedules are ended by the relay, not the panel, so they en
 
 ### The floor plan
 
-The rooms can also be shown as a heat map on your home's floor plan: each room in the colour of its temperature (blue for 12°, grey for 17°, orange for 21° and over), with its radiator where it really is. A radiator that's on glows. Tap a room to open it. The switch at the top (**List**, **Floor plan**) goes back and forth, and each device remembers which it shows.
+The rooms can also be shown as a heat map on your home's floor plan: each room in the colour of its temperature (blue for 12°, grey for 17°, orange for 21° and over), with its radiator where it really is. A radiator that's on glows. Tap a room to open it. On the panel its dial appears beside the plan, and **Its schedule** opens its week. The switch at the top (**List** or **Rooms**, and **Floor plan**) goes back and forth, and each device remembers which it shows.
 
 To set it up, give Claude a picture of the floor plan and ask it to put it on the heating app. Claude traces the rooms and leaves the plan with your relay (*set_floor_plan*). You can ask for changes the same way: *"the kitchen radiator is under the window"*. The plan is stored only on your relay, behind your access key, and not in this repository, which is public. Rooms without a smart valve are left empty, because nothing measures them.
 
