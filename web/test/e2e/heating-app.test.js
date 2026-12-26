@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { startBrowser, openPanel, NOW, dayStartOf } from '../support/browser.js';
 import { qrSvg } from '../../js/qr.js';
 import { phoneLink } from '../../js/radiators.js';
-import { installMocks, houseEnergy, fuseSettings, RAD_RELAY, RAD_KEY } from '../support/mocks.js';
+import { installMocks, houseEnergy, housePlan, fuseSettings, RAD_RELAY, RAD_KEY } from '../support/mocks.js';
 
 let env;
 before(async () => { env = await startBrowser(); });
@@ -53,6 +53,56 @@ test('the panel shows a code for the phone, and the link in it opens the app con
   // It opens straight there next time, showing the last answer at once.
   await page.reload();
   await page.locator('.hr-row').first().waitFor();
+  assert.deepEqual(problems, []);
+  await ctx.close();
+});
+
+test('the rooms on the floor plan: warm ones orange, a radiator that\'s on glows, and a tap opens the room', async () => {
+  const { ctx, page, problems } = await openPhone({ saved: true, plan: housePlan() });
+  const as = (name) => page.getByRole('group', { name: 'Show the rooms as' }).getByRole('button', { name });
+  await as('Floor plan').tap();
+  await page.locator('.fp-label[data-id="h-kitchen"]', { hasText: 'To 21°' }).waitFor();
+  assert.equal(await page.locator('button.fp-label').count(), 8);
+  assert.equal(await page.locator('.fp-rad.hot').count(), 3, 'the kitchen, the nursery and the spare bedroom');
+  assert.equal(await page.getByRole('button', { name: /^Kitchen: 20\.2° now\. Warming to 21°/ }).count(), 1);
+  assert.equal(await page.locator('.hr-row').count(), 0);
+  // Labels fit in their rooms, and nothing runs off the side.
+  assert.deepEqual(await page.locator('button.fp-label').evaluateAll((els) => els.filter((el) => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1).map((el) => el.dataset.id)), []);
+  assert.equal(await page.evaluate(() => document.querySelector('.hs-body').scrollWidth <= document.querySelector('.hs-body').clientWidth), true);
+
+  await page.locator('.fp-label[data-id="h-nursery"]').tap();
+  await page.locator('h1', { hasText: 'Nursery' }).waitFor();
+  await page.getByRole('button', { name: 'Turn off' }).tap();
+  await toast(page, 'Nursery: off');
+  await page.goBack();
+  await page.locator('.fp-label[data-id="h-nursery"]', { hasText: 'Off' }).waitFor();
+  assert.equal(await page.locator('.fp-rad.hot').count(), 2);
+  // A room is wherever its floor is, not only its label.
+  const hall = await page.locator('.fp-room[data-id="h-hallway"]').boundingBox();
+  await page.touchscreen.tap(hall.x + hall.width / 2, hall.y + hall.height - 8);
+  await page.locator('h1', { hasText: 'Hallway' }).waitFor();
+
+  // It opens like that next time.
+  await page.reload();
+  await page.locator('.fp-label').first().waitFor();
+  await as('List').tap();
+  await page.locator('.hr-row').first().waitFor();
+  assert.deepEqual(problems, []);
+  await ctx.close();
+});
+
+test('without a floor plan there is only the list, and a valve that isn\'t on the plan is under it', async () => {
+  const none = await openPhone({ saved: true });
+  await none.page.locator('.hr-row').first().waitFor();
+  assert.equal(await none.page.getByRole('button', { name: 'Floor plan' }).count(), 0);
+  await none.ctx.close();
+
+  const plan = housePlan();
+  plan.floors.pop();
+  const { ctx, page, problems } = await openPhone({ saved: true, plan });
+  await page.getByRole('button', { name: 'Floor plan' }).tap();
+  await page.locator('.fp-rest').getByRole('button', { name: 'Nursery 18.3°' }).tap();
+  await page.locator('h1', { hasText: 'Nursery' }).waitFor();
   assert.deepEqual(problems, []);
   await ctx.close();
 });

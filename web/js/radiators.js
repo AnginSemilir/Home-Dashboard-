@@ -5,6 +5,7 @@
 
 import { fetchJSON } from './util.js';
 import { readEnergy } from './energy.js';
+import { readPlan } from './floor-plan.js';
 
 export const MIN_C = 4, MAX_C = 35, STEP = 0.5;
 export const MODE_LABEL = { schedule: 'Schedule', manual: 'Manual', off: 'Off' };
@@ -117,6 +118,9 @@ export class Radiators {
   /** Leave the house's gas and electricity readings for the phone app (energy.js), or read what was left. */
   async shareEnergy(readings) { return this.#ask('/radiators/energy', { method: 'POST', body: JSON.stringify(readings) }); }
   async energy() { return readEnergy(await this.#ask('/radiators/energy')); }
+
+  /** The floor plan Claude left with the relay (floor-plan.js), or null. */
+  async plan() { return readPlan((await this.#ask('/radiators/plan'))?.plan); }
 }
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;

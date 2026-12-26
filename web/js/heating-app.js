@@ -19,9 +19,9 @@ const EVERY = 60e3; // look again this often while it's on screen
 
 const settings = loadSettings();
 const relay = new Radiators(settings);
-let state = null, use = null, energy = null, status = null;
-try { ({ state = null, use = null, energy = null } = JSON.parse(localStorage.getItem(KEPT) || '{}') || {}); } catch { /* start empty */ }
-const keep = () => { try { localStorage.setItem(KEPT, JSON.stringify({ state, use, energy })); } catch { /* not fatal */ } };
+let state = null, use = null, energy = null, plan = null, status = null;
+try { ({ state = null, use = null, energy = null, plan = null } = JSON.parse(localStorage.getItem(KEPT) || '{}') || {}); } catch { /* start empty */ }
+const keep = () => { try { localStorage.setItem(KEPT, JSON.stringify({ state, use, energy, plan })); } catch { /* not fatal */ } };
 /** The panel's readings, and its radiator sizes and prices, so the costs here are the same as there. */
 function takeEnergy(e) { if (!e) return; energy = e; Object.assign(settings.heating, e.heating); }
 if (energy) takeEnergy(energy);
@@ -131,7 +131,7 @@ class PhoneHeating extends HeatingScreen {
 const screen = new PhoneHeating({
   settings, save: () => saveSettings(settings),
   alone: true, // no panel behind it
-  data: () => state, status: () => status, usage: () => use, outside: () => null, gas: () => gasBars(energy),
+  data: () => state, status: () => status, usage: () => use, outside: () => null, gas: () => gasBars(energy), plan: () => plan,
   async change(who, change) {
     const r = await relay.set(who, change);
     take(r);
@@ -155,7 +155,7 @@ addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); install = e
 addEventListener('appinstalled', () => { install = null; screen.render(); });
 addEventListener('popstate', () => screen.back());
 
-let reading = null;
+let reading = null, planAt = 0;
 /** What the valves say now, then how the day has gone. */
 function read() {
   if (!relay.configured) return null;
@@ -166,6 +166,7 @@ function read() {
       screen.render();
       if (atLeast(state.version, '1.4.0')) use = await relay.usage();
       if (atLeast(state.version, '1.5.0') && !(Date.now() - (energy?.at ?? 0) < 20 * 60e3)) takeEnergy(await relay.energy());
+      if (atLeast(state.version, '1.8.0') && Date.now() - planAt > 3600e3) { plan = await relay.plan(); planAt = Date.now(); }
       keep();
     } catch (e) {
       status = { error: e?.status === 401 ? 'The relay didn\'t accept this phone\'s key. If you changed it, scan the panel\'s code again.' : describeError(e), at: Date.now() };
@@ -215,7 +216,8 @@ async function join({ relay: address, key }) {
   Object.assign(settings.radiators, wanted);
   saveSettings(settings);
   take(r);
-  use = energy = null;
+  use = energy = plan = null;
+  planAt = 0;
   status = { ok: true, at: Date.now() };
   shut();
   read();
@@ -233,7 +235,7 @@ function shut() {
 function forget() {
   Object.assign(settings.radiators, { relay: '', key: '' });
   saveSettings(settings);
-  state = use = energy = status = null;
+  state = use = energy = plan = status = null;
   localStorage.removeItem(KEPT);
   screen.reset();
   connect();

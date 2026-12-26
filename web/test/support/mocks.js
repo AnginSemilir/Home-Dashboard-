@@ -50,6 +50,26 @@ export function houseThings() {
   ];
 }
 
+/** A made-up floor plan for those valves, as the relay keeps it. The bathroom has no valve; the kitchen is open to the TV room. */
+export function housePlan() {
+  const box = (x, y, w, h) => [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+  return { floors: [
+    { name: 'Ground floor', outline: box(0, 0, 300, 480), walls: [[6, 250, 14, 50]], windows: [[60, 3, 150, 3], [40, 477, 130, 477]], doors: [[182, 350, 182, 390], [188, 180, 188, 210]], stairs: [[230, 340, 64, 80]], rooms: [
+      { id: 'h-kitchen', shape: box(6, 6, 180, 160), heater: [12, 40, 12, 90], open: { id: 'h-tv', line: [6, 166, 186, 166] } },
+      { id: 'h-tv', shape: box(6, 166, 180, 144), heater: [12, 190, 12, 240] },
+      { id: 'h-utility', name: 'Utility', shape: box(192, 6, 102, 160), heater: [288, 40, 288, 80] },
+      { name: 'WC', shape: box(192, 172, 102, 80) },
+      { id: 'h-living', shape: box(6, 316, 174, 158), heater: [50, 468, 120, 468] },
+      { id: 'h-hallway', shape: [[186, 316], [186, 258], [294, 258], [294, 474], [186, 474]], box: [186, 258, 108, 80], heater: [192, 400, 192, 440] }] },
+    { name: 'First floor', outline: box(0, 0, 300, 330), walls: [], windows: [[60, 3, 130, 3], [50, 327, 130, 327], [220, 327, 270, 327]], doors: [[183, 120, 183, 150]], stairs: [[230, 150, 64, 60]], rooms: [
+      { id: 'h-spare', shape: box(6, 6, 174, 150), heater: [60, 12, 130, 12] },
+      { name: 'Bathroom', shape: box(186, 6, 108, 90) },
+      { name: 'Landing', shape: box(186, 102, 108, 108), box: [186, 102, 108, 40] },
+      { id: 'h-master', shape: box(6, 162, 174, 162), heater: [55, 318, 125, 318] },
+      { id: 'h-nursery', shape: box(186, 216, 108, 108), heater: [220, 318, 270, 318] }] },
+  ] };
+}
+
 /** Gas and electricity as the panel leaves them with the relay: made up, but steady from run to run. Gas is read once a day. */
 export function houseEnergy(now, tz = 'Europe/London') {
   const wobble = (n) => ((n * 7919) % 17) / 17 - 0.5;
@@ -235,7 +255,7 @@ export function fullSettings(now) {
  * Install fake network for a Playwright page. Returns a log of calls, and `fail` to make a
  * service return errors (e.g. fail.add('octopus')).
  */
-export async function installMocks(page, { now, dayStart, fail = new Set(), kiaReading, xss = false, homeMiniStopsAt, readingsUntil, brightUntil, glow = false, brightAccount = 'one', fuseUntil, fuseNoGas = false, fuseNoElec = false, boiler, house = false, oldRelay = false, relay14 = false, energy, heatLog } = {}) {
+export async function installMocks(page, { now, dayStart, fail = new Set(), kiaReading, xss = false, homeMiniStopsAt, readingsUntil, brightUntil, glow = false, brightAccount = 'one', fuseUntil, fuseNoGas = false, fuseNoElec = false, boiler, house = false, oldRelay = false, relay14 = false, energy, plan, heatLog } = {}) {
   const calls = [];
   const json = (route, body, status = 200) => route.fulfill({ status, contentType: 'application/json', headers: { 'access-control-allow-origin': '*' }, body: JSON.stringify(body) });
   const kiaPayload = await encryptReading(kiaReading || { battery: 78, range: 182, charging: false, plugged: false, updated: now - 2 * 3600e3 }, KIA_KEY);
@@ -623,6 +643,8 @@ export async function installMocks(page, { now, dayStart, fail = new Set(), kiaR
   if (boiler) fakeKv.set('boiler', JSON.stringify(boiler));
   // `energy`: gas and electricity readings the panel has left there (houseEnergy), or { at, data }.
   if (energy) fakeKv.set('energy', JSON.stringify(energy.data ? energy : { at: Date.now(), data: energy }));
+  // `plan`: the floor plan Claude has left there (housePlan).
+  if (plan) fakeKv.set('plan', JSON.stringify(plan));
   const relayEnv = { EWELINK_APP_ID: 'APPIDTEST', EWELINK_APP_SECRET: 'secret-test', ACCESS_KEY: RAD_KEY, ...(boiler ? { GOOGLE_CLIENT_ID: 'cid', GOOGLE_CLIENT_SECRET: 'gs', NEST_PROJECT_ID: 'proj' } : {}), TOKENS: { get: async (k, t) => (fakeKv.has(k) ? (t === 'json' ? JSON.parse(fakeKv.get(k)) : fakeKv.get(k)) : null), put: async (k, v) => { fakeKv.set(k, v); }, delete: async (k) => { fakeKv.delete(k); } } };
   const relay = makeRelay({
     gap: 0,
