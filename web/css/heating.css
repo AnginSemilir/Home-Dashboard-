@@ -43,6 +43,7 @@
 
 /* ---------- The bar along the top ---------- */
 .hs-head { display: flex; align-items: center; gap: 0.7em; min-height: 3.4em; }
+.hs-acts { flex: none; display: flex; gap: 0.7em; }
 .hs-head h1 { flex: none; margin: 0 0.6em 0 0; font-size: 1.75em; font-weight: 680; letter-spacing: -0.02em; line-height: 1.1; }
 .hs-back { flex: none; width: max(3em, 44px); height: max(3em, 44px); margin-left: -0.6em; display: grid; place-items: center; border-radius: 50%; }
 .hs-back svg { width: 1.9em; height: 1.9em; }
@@ -308,13 +309,19 @@
 /* Messages sit over the bar at the top here, clear of the rooms and the schedule. */
 .heat-screen:not(.hidden) ~ .toast { top: 0.7em; bottom: auto; left: 34%; max-width: 46%; }
 
+/* A phone whose words are big for its width (its own text size counts, as these are ems): the buttons stay beside the
+   name, closer together, and then without their pictures. */
+@container (max-width: 23.5em) { .hs-acts { gap: 0.4em; } .hs-acts .hs-btn { padding: 0 0.8em; } }
+@container (max-width: 21.5em) { .hs-acts .hs-btn svg { display: none; } }
+@container (max-width: 19em) { .hs-head h1 { font-size: 1.4em; } .hs-acts .hs-btn { padding: 0 0.65em; } }
+
 /* A narrow window (a phone): one thing under another. */
 @media (max-width: 800px) {
   .heat-screen { padding: 0.6em 0.9em; }
-  .hs-head { flex-wrap: wrap; }
+  .hs-head { flex-wrap: wrap; container-type: inline-size; }
   .hs-boiler { order: 9; flex-basis: 100%; }
   .hs-boiler:empty, .hs-out { display: none; }
-  .hs-head h1 { flex: 1; }
+  .hs-head h1 { flex: 1; margin-right: 0; }
   .hs-body.v-rooms, .hs-body.v-room, .hs-body.v-costs { display: block; }
   .heat-screen:not(.hidden) ~ .toast { top: auto; bottom: 1em; left: 3%; right: 3%; max-width: none; transform: none; }
   .hr-axis { display: none; }
