@@ -7,6 +7,7 @@ import { h, svg, clamp, describeError } from './util.js';
 import { UI } from './icons.js';
 import { hhmm, startOfDay, dayKey, weekdayShort } from './time.js';
 import { atLeast, toStep, MIN_C } from './radiators.js';
+import { drawPlan } from './floor-plan.js';
 import {
   DAYS, DAY_NAME, DAY_SHORT, SNAP, NURSERY_MAX, NO_VALVE, SIZES, SIZE_ORDER, roomName, isNursery, heatPct, deg, clock, dayOf, minuteOf, planAt, targetOf,
   whenWords, dateWords, leftText, stateOf, boostTo, copyDay, moveStart, setTemp, splitPeriod, removePeriod, changedDays, costs, gasByDay, datesFor, money, hours,
@@ -33,6 +34,7 @@ const NEEDS = '1.4.0'; // the relay version with boosts, schedules and the heati
 const KEEPS = '1.5.0'; // the one where a room not in use goes back to that after a boost, for up to 90 days (not 14)
 const TEMPS = '1.7.0'; // the one with a schedule for a while
 export const IDLE_CLOSE = 3 * 60e3;
+const LAYOUT = 'heating.layout'; // this device shows the rooms as a 'list' or on the floor 'plan'
 
 const andList = (names) => (names.length < 2 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names.at(-1)}`);
 const minutesWords = (m) => (m < 60 ? `${m} minutes` : m === 60 ? '1 hour' : m < 1440 ? `${Math.round(m / 6) / 10} hours` : m === 1440 ? '1 day' : m === 10080 ? '1 week' : `${Math.round(m / 1440)} days`);
@@ -41,7 +43,7 @@ export class HeatingScreen {
   /**
    * @param {object} api
    *   data(): { list, at, boiler, version } | null; status(); usage(): the relay's heating log | null; gas(): Fuse's daily
-   *   bars; outside(): °C | null; settings; save(); change(ids, change): Promise; toast(text, ms, action); closed()
+   *   bars; plan(): the floor plan | null; outside(): °C | null; settings; save(); change(ids, change): Promise; toast(text, ms, action); closed()
    *   alone: true when there's no panel behind it (the phone app): no way out, and foot() gives more buttons
    */
   constructor(api, tz) {
@@ -50,6 +52,7 @@ export class HeatingScreen {
     this.pend = new Map(); // id → { tag, patch }: changes on their way
     this.queue = Promise.resolve();
     this.touched = 0;
+    try { this.layout = localStorage.getItem(LAYOUT) || 'list'; } catch { this.layout = 'list'; }
     this.reset();
     this.head = h('header', { class: 'hs-head' });
     this.note = h('div', { class: 'hs-note hidden', role: 'status' });
@@ -85,6 +88,16 @@ export class HeatingScreen {
   get temps() { return atLeast(this.api.data()?.version, TEMPS); }
 
   get costing() { return this.full && !this.api.alone; }
+
+  /** The rooms on the floor plan, if that's what this device shows and the relay has one. */
+  get mapped() { return this.layout === 'plan' && !!this.api.plan?.(); }
+
+  setLayout(layout) {
+    this.layout = layout;
+    try { localStorage.setItem(LAYOUT, layout); } catch { /* until it's closed */ }
+    this.body.scrollTop = 0;
+    this.render();
+  }
 
   open() {
     this.touched = Date.now();
@@ -202,7 +215,7 @@ export class HeatingScreen {
     this.note.classList.toggle('hidden', !why);
     this.note.replaceChildren(why || '');
     const top = this.body.scrollTop;
-    this.body.className = `hs-body v-${this.view}`;
+    this.body.className = `hs-body v-${this.view}${this.view === 'rooms' && this.mapped ? ' as-plan' : ''}`;
     this.body.replaceChildren(...this.drawBody(now, data));
     this.body.scrollTop = top;
     this.drawSheet(now);
@@ -248,20 +261,45 @@ export class HeatingScreen {
       return [h('div', { class: 'hs-empty' }, this.api.status()?.error ? 'No radiators to show yet.' : data ? 'eWeLink didn\'t list any radiator valves. The relay\'s setup page shows what it did list.' : 'Asking eWeLink…')];
     }
     const c = this.costing ? this.cost('today', now) : null;
+    if (this.mapped) return [this.drawLayouts(), ...this.drawMap(rooms, now), this.drawFoot(rooms, c)];
     const min = minuteOf(now, this.tz);
     const axis = h('div', { class: 'hr-axis', 'aria-hidden': 'true' }, h('div', { class: 'hr-hours' },
       ...[0, 3, 6, 9, 12, 15, 18, 21, 24].filter((x) => Math.abs(x * 60 - min) > 85).map((x) => h('span', { style: { left: pct(x / 24) } }, clock(x * 60).replace(/^00:00$/, x ? '24:00' : '00:00'))),
       h('b', { style: { left: pct(min / 1440) } }, hhmm(now, this.tz))), ...(this.full ? [h('span', {}, c && !this.api.alone ? 'Today' : ''), h('span', {}, 'Boost to')] : []));
+    return [
+      this.drawLayouts(),
+      h('div', { class: `hr-list${this.api.alone ? ' no-cost' : ''}` }, axis, ...rooms.map((r) => this.drawRow(r, now, this.api.alone ? null : c?.rooms[r.id]))),
+      this.drawFoot(rooms, c, this.full ? h('div', { class: 'hr-key' },
+          h('span', {}, h('i', { class: 'k-plan' }), 'planned'), h('span', {}, h('i', { class: 'k-real' }), 'measured'), h('span', {}, h('i', { class: 'k-heat' }), 'radiator on')) : h('span')),
+    ];
+  }
+
+  /** The switch at the top: a list, or the floor plan (if there is one). */
+  drawLayouts() {
+    if (!this.api.plan?.()) return '';
+    const seg = (layout, label) => h('button', { class: `hs-seg${this.layout === layout ? ' on' : ''}`, type: 'button', 'aria-pressed': String(this.layout === layout), onclick: () => this.setLayout(layout) }, label);
+    return h('div', { class: 'hs-segs hr-as', role: 'group', 'aria-label': 'Show the rooms as' }, seg('list', 'List'), seg('plan', 'Floor plan'));
+  }
+
+  /** Every room on the floor plan, coloured by how warm it is; its radiator glows while it's on. */
+  drawMap(rooms, now) {
+    const on = Object.fromEntries(rooms.map((r) => {
+      const state = stateOf(r, now, this.tz), hot = r.online && r.heating && r.mode !== 'off', c = r.online ? r.tempC : null;
+      const note = !r.online ? 'Offline' : r.boost && !r.boost.away ? `Boost ${deg(r.boost.c)}` : r.boost?.away ? 'Not in use' : r.mode === 'off' ? 'Off' : r.mode === 'manual' ? `Held ${deg(r.targetC)}` : hot ? `To ${deg(targetOf(r, now, this.tz))}` : '';
+      return [r.id, { name: r.name, c, hot, note, busy: r.busy, says: `${r.name}: ${c == null ? 'temperature not known' : `${deg(c)} now`}. ${state.text}` }];
+    }));
+    const placed = new Set(this.api.plan().floors.flatMap((f) => f.rooms.map((r) => r.id))), rest = rooms.filter((r) => !placed.has(r.id));
+    const mark = (cls, label) => h('span', {}, h('i', { class: cls }), label);
+    return [...drawPlan(this.api.plan(), on, (id) => this.go('room', id), [h('div', { class: 'fp-marks' }, mark('m-hot', 'Radiator on'), mark('m-rad', 'Radiator off'))]),
+      rest.length ? h('div', { class: 'fp-rest' }, h('span', {}, 'Not on the plan'), ...rest.map((r) => h('button', { class: 'hs-btn', type: 'button', onclick: () => this.go('room', r.id) }, `${r.name} ${deg(on[r.id].c)}`))) : ''];
+  }
+
+  drawFoot(rooms, c, key = '') {
     // Rooms not in use stay that way.
     const off = rooms.filter((r) => r.online && (r.boost ? !r.boost.away && !r.boost.then : r.mode === 'manual'));
-    return [
-      h('div', { class: `hr-list${this.api.alone ? ' no-cost' : ''}` }, axis, ...rooms.map((r) => this.drawRow(r, now, this.api.alone ? null : c?.rooms[r.id]))),
-      h('footer', { class: 'hr-foot' },
-        this.full ? h('div', { class: 'hr-key' },
-          h('span', {}, h('i', { class: 'k-plan' }), 'planned'), h('span', {}, h('i', { class: 'k-real' }), 'measured'), h('span', {}, h('i', { class: 'k-heat' }), 'radiator on')) : h('span'),
-        c ? h('div', { class: 'hr-total' }, `About ${money(c.pence)} of heating so far today`) : h('span'),
-        this.full && (off.length > 1 || off.some((r) => !r.boost)) ? h('button', { class: 'hs-btn', type: 'button', onclick: () => this.setMode(off, 'schedule') }, icon('clock'), off.length === 1 ? `Put ${off[0].name} back on schedule` : `Put ${off.length} rooms back on schedule`) : h('span'), ...(this.api.foot?.() || [])),
-    ];
+    return h('footer', { class: 'hr-foot' }, key,
+      c ? h('div', { class: 'hr-total' }, `About ${money(c.pence)} of heating so far today`) : h('span'),
+      this.full && (off.length > 1 || off.some((r) => !r.boost)) ? h('button', { class: 'hs-btn', type: 'button', onclick: () => this.setMode(off, 'schedule') }, icon('clock'), off.length === 1 ? `Put ${off[0].name} back on schedule` : `Put ${off.length} rooms back on schedule`) : h('span'), ...(this.api.foot?.() || []));
   }
 
   drawRow(r, now, cost) {

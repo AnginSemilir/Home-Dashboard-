@@ -35,6 +35,12 @@ The panel checks the radiators every 5 minutes (every 15 at night), and every mi
 
 Boosts and temporary schedules are ended by the relay, not the panel, so they end even if the tablet is off. If someone changes the room by hand in the meantime (on the valve, or in the eWeLink app), the boost is forgotten and their change stays.
 
+### The floor plan
+
+The rooms can also be shown as a heat map on your home's floor plan: each room in the colour of its temperature (blue for 12°, grey for 17°, orange for 21° and over), with its radiator where it really is. A radiator that's on glows. Tap a room to open it. The switch at the top (**List**, **Floor plan**) goes back and forth, and each device remembers which it shows.
+
+To set it up, give Claude a picture of the floor plan and ask it to put it on the heating app. Claude traces the rooms and leaves the plan with your relay (*set_floor_plan*). You can ask for changes the same way: *"the kitchen radiator is under the window"*. The plan is stored only on your relay, behind your access key, and not in this repository, which is public. Rooms without a smart valve are left empty, because nothing measures them.
+
 ### On your phone
 
 The Heating screen also works on its own, as an app on a phone's home screen. It doesn't need the rest of the panel.
@@ -47,7 +53,7 @@ The Heating screen also works on its own, as an app on a phone's home screen. It
 
 It works anywhere with an internet connection. Along the bottom are five tabs:
 
-- **Rooms**: everything the panel's Heating screen does.
+- **Rooms**: everything the panel's Heating screen does, as a list or on your [floor plan](#the-floor-plan).
 - **Costs**: what each room's heating has cost, the same figures as on the panel.
 - **Gas** and **Electricity**: what each has cost over a day, week, month or year, with a chart in pounds or kWh, and how that compares. Tap a bar for its figures, or the arrows for the days and months before.
 - **Settings**: colours (day, night, sepia, or the same as the phone), text size, how long a one-tap boost lasts, adding another phone, and this phone's connection to the relay.
@@ -119,7 +125,7 @@ Like the Fuse relay, nothing needs changing in the repository: the panel already
 2. **Name**: *Home radiators*. **URL**: your worker's address followed by `/mcp/` and your access key, like `https://radiators-relay.yourname.workers.dev/mcp/YOURKEY`. The setup page shows it ready to copy. Leave the OAuth settings empty.
 3. **Add**, then turn it on in a chat. Try *"What are my radiators at?"* or *"Put the kitchen back on its schedule"*.
 
-Claude gets seven tools:
+Claude gets nine tools:
 
 - **list_radiators**: the temperatures, targets, modes and batteries;
 - **set_radiator_temperature**: a temperature for one radiator or all of them, which puts them on Manual;
@@ -127,6 +133,7 @@ Claude gets seven tools:
 - **boost_radiator**: a temperature for a while, for one radiator or all of them, then back by itself (*"warm the spare room until 5"*, or *"we won't use the living room for two weeks"*);
 - **get_radiator_schedule**: a valve's weekly schedule, day by day;
 - **get_heating_history**: every half hour's room temperatures and heating, the boiler, the weather outside (from Open-Meteo), and each day's gas and electricity, for up to 14 days at a time. The relay records it while the boiler rule is on, and keeps it for about a year;
+- **get_floor_plan** and **set_floor_plan**: the [floor plan](#the-floor-plan);
 - **set_radiator_schedule**: replace some days of it (*"make the kitchen 21 from 6 to 8 every evening"*). The relay reads the schedule first, leaves the other days alone, and reads it back to check it was kept. The answer shows it before and after. It can also be for a while (*"…until the 7th, then back to normal"*).
 
 eWeLink sometimes reports an error (4002) for a change that went through. The relay checks what the radiator is really set to before telling you it failed.
@@ -146,6 +153,7 @@ The panel's site updates by itself, but the relay is your own copy on Cloudflare
 
 **By hand instead:** open [relay/radiators-relay.js](../relay/radiators-relay.js), press **Copy raw file**, and in Cloudflare open the worker → **Edit code**, select everything, paste, then **Deploy**. The version is on the line that starts `const VERSION`.
 
+- **1.8.0** keeps the floor plan. Disconnect and reconnect the connector in Claude so it sees the new tools.
 - **1.7.0** adds temporary schedules: the relay keeps the usual one and puts it back on the day you choose.
 - **1.6.0** keeps a year of half-hourly room temperatures, which Claude can read (*get_heating_history*) to work out how well the house holds its heat.
 - **1.5.0** adds gas, electricity and costs on the phone, rooms not in use for up to 90 days (before it, 14), and going back to that after a boost.
@@ -225,7 +233,7 @@ The panel updates itself, but the relay is a copy in your own Cloudflare account
 ## Keeping it private
 
 - **The access key is the only thing between the internet and your radiators.** It's in Claude's connector address, so treat that address like a password. Don't paste it anywhere public or show it in a screenshot. To change the key, generate a new one, update `ACCESS_KEY` on Cloudflare, the panel's Settings and Claude's connector.
-- **The relay keeps only the sign-ins, any boosts under way, and how long each room was heated** each day for two months (in the KV namespace). It passes only what the panel and Claude need: the radiators' readings and the changes you make. It can't see or change any other device on your eWeLink account, and it never sees your eWeLink password, which you type into eWeLink's own page.
+- **The relay keeps only the sign-ins, any boosts under way, how long each room was heated** each day for two months, **a year of room temperatures, the copy of your gas and electricity readings, and your floor plan** if you gave it one (in the KV namespace). It passes only what the panel and Claude need: the radiators' readings and the changes you make. It can't see or change any other device on your eWeLink account, and it never sees your eWeLink password, which you type into eWeLink's own page.
 - `/radiators` only answers your panel's page **and** needs the key. The setup page and Claude's address need the key. Everything else gets *Not found*.
 - **To switch it all off**, delete the worker on Cloudflare (or delete the app in eWeLink's console).
 

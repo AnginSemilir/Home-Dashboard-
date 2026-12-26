@@ -328,7 +328,7 @@ test('Claude (MCP): only at the secret address; initialize, the tools, and notif
   assert.equal(await r.text(), '');
 
   const tools = (await (await mcp({ jsonrpc: '2.0', id: 3, method: 'tools/list' })).json()).result.tools;
-  assert.deepEqual(tools.map((t) => t.name), ['list_radiators', 'set_radiator_temperature', 'set_radiator_mode', 'boost_radiator', 'get_radiator_schedule', 'get_heating_history', 'set_radiator_schedule']);
+  assert.deepEqual(tools.map((t) => t.name), ['list_radiators', 'set_radiator_temperature', 'set_radiator_mode', 'boost_radiator', 'get_radiator_schedule', 'get_heating_history', 'get_floor_plan', 'set_floor_plan', 'set_radiator_schedule']);
   for (const t of tools) assert.equal(t.inputSchema.type, 'object');
   assert.equal(tools[0].annotations.readOnlyHint, true);
   assert.deepEqual(tools[2].inputSchema.properties.mode.enum, ['schedule', 'manual', 'off']);
@@ -1064,6 +1064,41 @@ test('a usual schedule the valve won\'t take back: tried again, less and less of
   await relay.scheduled({}, env);
   assert.deepEqual(posted().at(-1).params, usual);
   assert.deepEqual(weeksKept(), []);
+});
+
+test('the floor plan: Claude leaves it with the relay, by the radiators\' names; the panel reads it by their IDs', async () => {
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  fakeValves();
+  const box = (x, y, w, h) => [[x, y], [x + w, y], [x + w, y + h], [x, y + h]];
+  const plan = { floors: [{ name: 'Ground floor', outline: box(0, 0, 200, 100), doors: [[100, 40, 100, 60.04]], rooms: [
+    { radiator: 'kitchen', shape: box(5, 5, 90, 90), heater: [10, 20, 10, 60], open_to: { radiator: 'Living', line: [95, 5, 95, 95] } },
+    { radiator: 'Living', name: 'Lounge', shape: box(95, 5, 60, 90) }, { name: 'WC', shape: box(160, 5, 35, 90) }] }] };
+  assert.deepEqual(await (await ask('/radiators/plan')).json(), { plan: null });
+  assert.match((await callTool('get_floor_plan', {})).content[0].text, /no floor plan yet/);
+
+  let res = await callTool('set_floor_plan', { plan });
+  assert.equal(res.isError, false, res.content[0].text);
+  assert.match(res.content[0].text, /^Saved the floor plan: Ground floor\. On it: .*Kitchen radiator/);
+  const kept = (await (await ask('/radiators/plan')).json()).plan.floors[0];
+  assert.deepEqual([kept.rooms[0].id, kept.rooms[0].open.id === kept.rooms[1].id, kept.rooms[1].name, kept.rooms[2].id], ['a4c138trv2', true, 'Lounge', undefined]);
+  assert.deepEqual([kept.doors, kept.walls], [[[100, 40, 100, 60]], []]);
+  // Read back in the form it was given, so a part of it can be changed.
+  const back = JSON.parse((await callTool('get_floor_plan', {})).content[0].text);
+  assert.equal(back.floors[0].rooms[0].radiator, 'Kitchen radiator');
+  assert.equal((await callTool('set_floor_plan', { plan: back })).isError, false);
+
+  // Anything odd is refused, and what was there stays.
+  const but = (change) => { const p = structuredClone(plan); change(p.floors[0]); return { plan: p }; };
+  for (const [args, why] of [[{}, /1 to 4 floors/], [but((f) => { f.rooms[1].radiator = 'kitchen'; }), /there twice/], [but((f) => { f.rooms[0].radiator = 'Attic'; }), /Attic|No radiator/i],
+    [but((f) => { f.rooms[2].shape = [[1, 2]]; }), /WC should be 3 to 60 corners/], [but((f) => { f.outline[0] = ['0', 0]; }), /2 numbers/], [but((f) => { f.windows = [[1, 2, 3]]; }), /windows should be 4 numbers/]]) {
+    res = await callTool('set_floor_plan', args);
+    assert.equal(res.isError, true);
+    assert.match(res.content[0].text, why);
+  }
+  assert.equal((await (await ask('/radiators/plan')).json()).plan.floors[0].rooms.length, 3);
+  assert.equal((await relay.fetch(new Request('https://relay.example/radiators/plan', { headers: { Origin: 'https://anginsemilir.github.io', 'X-Access-Key': 'wrong' } }), env)).status, 401, 'it needs the key');
+  await callTool('set_floor_plan', { plan: { floors: [] } });
+  assert.deepEqual(await (await ask('/radiators/plan')).json(), { plan: null });
 });
 
 test('the heating log: minutes by room and day, across midnight, from what was on at the last save; gaps don\'t count', () => {

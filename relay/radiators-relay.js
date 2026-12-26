@@ -44,12 +44,13 @@ const LIST_FRESH = 30e3; // reuse eWeLink's answer for 30 s: the free app allows
 const GAP = 600; // ms between calls when changing several radiators (eWeLink asks for 500 ms or more)
 const STATE_LIFE = 15 * 60e3; // how long a Connect eWeLink link stays valid
 const MIN_C = 4, MAX_C = 35; // (not exported: Cloudflare only takes functions and objects)
-const VERSION = '1.7.0';
+const VERSION = '1.8.0';
 const TIMEOUT = 15e3; // give up on eWeLink or Google after this long, rather than hang
 const HEARTBEAT = 10 * 60e3; // save that the boiler rule ran at least this often (144 KV writes a day, of 1,000)
 const BOOST_MIN = 5, BOOST_MAX = 90 * 24 * 60; // minutes a boost can last
 const AWAY_FROM = 24 * 60; // some rooms held for this long or more aren't in use (all of them: the house is empty)
 const ENERGY_MAX = 64 * 1024; // characters of gas and electricity readings the panel can share with your phone
+const PLAN_MAX = 48 * 1024; // characters of floor plan
 const HALF_HOUR = 30 * 60e3;
 const TRACE = 48; // half hours of temperatures and heating kept for the panel's charts: a day
 const ARCHIVE_EVERY = 12; // half hours between saving them to the long history: 4 KV writes a day
@@ -450,6 +451,11 @@ const json = (body, status = 200, headers = {}) => new Response(JSON.stringify(b
 // ---------- Claude (MCP) ----------
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
 const RADIATOR_ARG = { type: 'string', description: 'The radiator\'s name as listed by list_radiators (a unique part of it is enough), or "all" for every radiator.' };
+// The parts of a floor plan: a shape's corners, four numbers (a line or a box), and a list of those.
+const LINE_ARG = { type: 'array', items: { type: 'number' }, minItems: 4, maxItems: 4 };
+const LINES_ARG = { type: 'array', items: LINE_ARG, maxItems: 60 };
+const SHAPE_ARG = { type: 'array', items: { type: 'array', items: { type: 'number' }, minItems: 2, maxItems: 2 }, minItems: 3, maxItems: 60 };
+
 export const TOOLS = [
   {
     name: 'list_radiators',
@@ -517,6 +523,59 @@ export const TOOLS = [
     annotations: { readOnlyHint: true, openWorldHint: false },
   },
   {
+    name: 'get_floor_plan',
+    title: 'Read the floor plan',
+    description: 'Read the floor plan that the phone app and the wall panel draw their heat map on, as JSON, in the form set_floor_plan takes. Read it before changing part of it, such as where a radiator is.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  },
+  {
+    name: 'set_floor_plan',
+    title: 'Set the floor plan',
+    description: 'Give the home\'s floor plan, so the phone app and the wall panel can show the rooms as a heat map, where tapping a room opens its radiator. It replaces the whole plan (an empty list of floors removes it), and stays in the user\'s own relay. Trace it from the picture the user gives: '
+      + 'coordinates are in any unit, the same for every floor (the picture\'s pixels are fine), x to the right and y down. Shapes are lists of [x, y] corners. A room\'s shape is its floor, inside its walls: the outline, filled with the wall colour, shows between rooms. Give the ground floor first.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        plan: {
+          type: 'object', required: ['floors'], additionalProperties: false,
+          properties: {
+            floors: {
+              type: 'array', maxItems: 4,
+              items: {
+                type: 'object', required: ['name', 'outline', 'rooms'], additionalProperties: false,
+                properties: {
+                  name: { type: 'string', description: 'Such as "Ground floor".' },
+                  outline: { ...SHAPE_ARG, description: 'Outside of the outer walls.' },
+                  rooms: {
+                    type: 'array', minItems: 1, maxItems: 24,
+                    items: {
+                      type: 'object', required: ['shape'], additionalProperties: false,
+                      properties: {
+                        radiator: { type: 'string', description: 'Its radiator, as list_radiators names it. Leave out for a room without a smart valve.' },
+                        name: { type: 'string', description: 'A short label. Default: the radiator\'s own name.' },
+                        shape: SHAPE_ARG,
+                        box: { ...LINE_ARG, description: '[x, y, width, height]: the clear part of the room, where its label goes. Default: all of it.' },
+                        heater: { ...LINE_ARG, description: '[x1, y1, x2, y2]: where the radiator is, as a line just inside the wall.' },
+                        open_to: { type: 'object', required: ['radiator', 'line'], additionalProperties: false, properties: { radiator: { type: 'string' }, line: LINE_ARG }, description: 'For a room open to another without a door: that room\'s radiator, and the line [x1, y1, x2, y2] where they meet (their shapes should touch there).' },
+                      },
+                    },
+                  },
+                  walls: { ...LINES_ARG, description: '[x, y, width, height] of anything solid inside a room\'s shape, such as a chimney breast.' },
+                  windows: { ...LINES_ARG, description: '[x1, y1, x2, y2], along the middle of the wall.' },
+                  doors: { ...LINES_ARG, description: '[x1, y1, x2, y2] of each doorway, along the middle of the wall.' },
+                  stairs: { ...LINES_ARG, description: '[x, y, width, height] of each flight.' },
+                },
+              },
+            },
+          },
+        },
+      },
+      required: ['plan'], additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
+  },
+  {
     name: 'set_radiator_schedule',
     title: 'Change a radiator\'s schedule',
     description: 'Replace the schedule of one radiator valve (or all of them) for the days given; other days stay as they are. Call get_radiator_schedule first, and keep every period the user did not ask to change. '
@@ -546,6 +605,45 @@ const INSTRUCTIONS = 'These tools control the Sonoff TRVZB radiator valves in th
   + 'whenever any radiator is heating, through the Nest thermostat: don\'t change the Nest\'s temperature, change the radiators.';
 
 const MODE_WORDS = { schedule: 'back on its schedule', manual: 'on manual (holding its manual temperature)', off: 'off' };
+
+// ---------- The floor plan ----------
+/** A floor plan as Claude gives it, checked, with each radiator as its valve's ID (its name may change). `list`: the valves. */
+export function checkPlan(plan, list) {
+  const bad = (what) => new Problem(400, `The floor plan wasn't saved: ${what}.`);
+  if (!Array.isArray(plan?.floors) || !plan.floors.length || plan.floors.length > 4) throw bad('it needs 1 to 4 floors');
+  const nums = (v, n, what) => {
+    if (!Array.isArray(v) || v.length !== n || !v.every((x) => typeof x === 'number' && Math.abs(x) <= 1e5)) throw bad(`${what} should be ${n} numbers`);
+    return v.map((x) => Math.round(x * 10) / 10);
+  };
+  const shape = (v, what) => {
+    if (!Array.isArray(v) || v.length < 3 || v.length > 60) throw bad(`${what} should be 3 to 60 corners`);
+    return v.map((p) => nums(p, 2, `each corner of ${what}`));
+  };
+  const lines = (v, what) => { if (v != null && (!Array.isArray(v) || v.length > 60)) throw bad(`${what} should be a list`); return (v || []).map((x) => nums(x, 4, `each of the ${what}`)); };
+  const word = (v) => String(v ?? '').trim().slice(0, 30);
+  const valve = (who) => { const [r, ...more] = pick(list, String(who)); if (more.length) throw bad(`"${who}" is more than one radiator`); return r.id; };
+  const seen = new Set();
+  return {
+    floors: plan.floors.map((f, i) => {
+      const floor = word(f?.name) || `Floor ${i + 1}`;
+      if (!Array.isArray(f?.rooms) || !f.rooms.length || f.rooms.length > 24) throw bad(`${floor} needs 1 to 24 rooms`);
+      return {
+        name: floor, outline: shape(f.outline, `${floor}'s outline`),
+        rooms: f.rooms.map((r) => {
+          const id = r?.radiator ? valve(r.radiator) : null, what = word(r?.name) || word(r?.radiator) || 'a room';
+          if (id && seen.has(id)) throw bad(`${r.radiator} is there twice`);
+          seen.add(id);
+          return {
+            ...(id ? { id } : {}), ...(word(r.name) ? { name: word(r.name) } : {}), shape: shape(r.shape, what),
+            ...(r.box ? { box: nums(r.box, 4, `${what}'s box`) } : {}), ...(r.heater ? { heater: nums(r.heater, 4, `${what}'s heater`) } : {}),
+            ...(r.open_to ? { open: { id: valve(r.open_to.radiator), line: nums(r.open_to.line, 4, `${what}'s open_to line`) } } : {}),
+          };
+        }),
+        ...Object.fromEntries(['walls', 'windows', 'doors', 'stairs'].map((k) => [k, lines(f[k], k)])),
+      };
+    }),
+  };
+}
 
 // ---------- The worker ----------
 /** The worker. `fetch` and `gap` can be swapped in tests (the panel's browser tests run it against a fake eWeLink). */
@@ -1080,6 +1178,24 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
     return kept ? { agoMs: Math.max(0, Date.now() - kept.at), data: kept.data } : { agoMs: null, data: null };
   }
 
+  /** Claude changes the floor plan, and says which radiators are on it. */
+  async function setPlan(env, plan) {
+    if (Array.isArray(plan?.floors) && !plan.floors.length) { await env.TOKENS.delete('plan'); return 'The floor plan is gone. The phone app and the panel show the rooms as a list.'; }
+    const list = await radiators(env), kept = checkPlan(plan, list), text = JSON.stringify(kept);
+    if (text.length > PLAN_MAX) throw new Problem(413, 'That\'s too much floor plan to keep: leave out some detail.');
+    await env.TOKENS.put('plan', text);
+    const on = new Set(kept.floors.flatMap((f) => f.rooms.map((r) => r.id))), name = (yes) => list.filter((r) => on.has(r.id) === yes).map((r) => r.name).join(', ');
+    return `Saved the floor plan: ${kept.floors.map((f) => f.name).join(', ')}. On it: ${name(true) || 'no radiators'}.${name(false) ? ` Not on it: ${name(false)}.` : ''} The phone app and the panel pick it up the next time they're opened.`;
+  }
+
+  /** The plan in the form it was given. */
+  async function getPlan(env) {
+    const plan = await env.TOKENS.get('plan', 'json');
+    if (!plan) return 'There is no floor plan yet. Ask the user for a picture of one, then use set_floor_plan.';
+    const names = Object.fromEntries((await radiators(env)).map((r) => [r.id, r.name])), named = (id) => names[id] || id;
+    return JSON.stringify({ floors: plan.floors.map((f) => ({ ...f, rooms: f.rooms.map(({ id, open, ...r }) => ({ ...(id ? { radiator: named(id) } : {}), ...r, ...(open ? { open_to: { radiator: named(open.id), line: open.line } } : {}) })) })) });
+  }
+
   /** Outdoor weather by the hour from Open-Meteo (free, no key), near where the panel is: { hour: [°C, km/h, W/m²] }. */
   async function weather(place, from, to) {
     const day = (ms) => new Date(ms).toISOString().slice(0, 10);
@@ -1145,6 +1261,8 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
       }))).join('\n');
     }
     if (name === 'get_heating_history') return history(env, args);
+    if (name === 'get_floor_plan') return getPlan(env);
+    if (name === 'set_floor_plan') return setPlan(env, args.plan);
     if (name === 'set_radiator_schedule') return changeSchedule(env, args.radiator, args.days, args.periods, args.minutes);
     if (name === 'boost_radiator') {
       const end = Number(args.minutes) === 0;
@@ -1227,6 +1345,7 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
       }, 200, cors);
       if (req.method === 'GET' && /\/usage\/?$/.test(url.pathname)) return json(await heatLog(env), 200, cors);
       if (/\/energy\/?$/.test(url.pathname)) return json(await energy(req, env), 200, cors);
+      if (req.method === 'GET' && /\/plan\/?$/.test(url.pathname)) return json({ plan: await env.TOKENS.get('plan', 'json') }, 200, cors);
       if (req.method === 'GET') {
         await radiators(env, { fresh: url.searchParams.has('fresh') });
         return await answer();
@@ -1412,7 +1531,7 @@ ${await boilerSection(env, origin, key)}
       const url = new URL(req.url);
       const origin = url.origin;
       const path = url.pathname.replace(/\/+$/, '') || '/';
-      if (path === '/radiators' || path === '/radiators/usage' || path === '/radiators/energy') {
+      if (path === '/radiators' || path === '/radiators/usage' || path === '/radiators/energy' || path === '/radiators/plan') {
         const from = req.headers.get('Origin');
         if (from && from !== PANEL) return new Response('Not allowed', { status: 403 });
         if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
