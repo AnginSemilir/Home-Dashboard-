@@ -52,6 +52,7 @@ export const state = {
   fuseDays: cache.fuseDays || {}, // Fuse's hourly bars for today and yesterday: { 'YYYY-MM-DD': { at, elec, gas, export, has } }
   fuseNewest: cache.fuseNewest || null, // { elec, gas }: when each fuel's newest reading ends (for the ⚙ checklist)
   fuseRanges: cache.fuseRanges || {}, // this month's daily bars and this year's monthly bars: { 'M:2026-10' | 'Y:2026': { at, pid, elec, gas, export, has, skipped } }
+  floorPlan: cache.floorPlan || null, // the home's floor plan for the Heating screen (floor-plan.js), from your relay
   radiators: cache.radiators || null, // { list, at, boiler, version }: the radiator valves (and the boiler rule), from your relay
 };
 
@@ -59,7 +60,7 @@ const persist = () => saveCache({
   rates: state.rates, ratesTariff: state.ratesTariff, standingP: state.standingP, tele: state.tele, demand: state.demand, lastDemandAt: state.lastDemandAt, costP: state.costP,
   thermo: state.thermo, camera: state.camera, events: state.events, weather: state.weather, kia: state.kia, shopping: state.shopping,
   place: state.place, brightSlots: state.brightSlots, brightLive: state.brightLive, brightDemand: state.brightDemand,
-  fuseDays: state.fuseDays, fuseNewest: state.fuseNewest, fuseRanges: state.fuseRanges, radiators: state.radiators,
+  fuseDays: state.fuseDays, fuseNewest: state.fuseNewest, fuseRanges: state.fuseRanges, radiators: state.radiators, floorPlan: state.floorPlan,
 });
 
 const google = new Google(settings, save);
@@ -580,10 +581,18 @@ function closeStats() { ui.closeStats(refs); }
 // ---------- Radiators (Sonoff TRVZB, through your relay) and the Heating screen ----------
 let heatUse = null; // the relay's heating log (not kept: it's asked for when the screen opens)
 let heating;
+let planRead = 0; // when the floor plan was last asked for
 
 function keepRadiators(r) { state.radiators = { list: r.radiators, at: r.at, boiler: r.boiler, version: r.version }; }
 
 async function refreshRadiators({ fresh = false } = {}) { keepRadiators(await radiators.list({ fresh })); shareEnergy(); }
+
+/** The floor plan Claude left with the relay. It hardly ever changes: asked for when the Heating screen opens, once an hour at most. */
+async function refreshPlan() {
+  if (!atLeast(state.radiators?.version, '1.8.0') || Date.now() - planRead < 3600e3) return;
+  state.floorPlan = await radiators.plan();
+  planRead = Date.now();
+}
 
 async function refreshHeatUse() {
   if (!atLeast(state.radiators?.version, '1.4.0')) return;
@@ -595,6 +604,7 @@ const heatingApi = {
   data: () => state.radiators,
   status: () => state.status.radiators,
   usage: () => heatUse,
+  plan: () => state.floorPlan,
   outside: () => state.weather?.now?.temp ?? null,
   // The house's real gas, by day, when it comes from Fuse: this month and last.
   gas: () => (useFuse() ? [monthPeriod(Date.now(), -1), monthPeriod(Date.now())].flatMap((p) => state.fuseRanges[p.key]?.gas || []) : []),
@@ -615,6 +625,7 @@ async function readHeating() {
     state.status.radiators = { ok: true, at: Date.now() };
     heating.render();
     await refreshHeatUse();
+    await refreshPlan();
   } catch (e) {
     state.status.radiators = { error: describeError(e), at: Date.now(), stale: true };
   }
@@ -1252,7 +1263,7 @@ async function boot() {
   source('spotify', refreshMusic, musicInterval, { enabled: spotifyReady, clear: () => { state.music = null; }, render: renderMusic })();
   source('kia', refreshKia, minutes(15), { staleAfter: 6 * 3600e3, enabled: () => !!(settings.kia.url && settings.kia.key), clear: () => { state.kia = null; } })();
   // Radiators: every 5 minutes (15 at night). The relay's free eWeLink app allows 50,000 calls a month.
-  source('radiators', refreshRadiators, () => (nightNow() ? 15 : 5) * 60e3, { staleAfter: 30 * 60e3, enabled: () => radiators.configured, clear: () => { state.radiators = null; heatUse = null; } })();
+  source('radiators', refreshRadiators, () => (nightNow() ? 15 : 5) * 60e3, { staleAfter: 30 * 60e3, enabled: () => radiators.configured, clear: () => { state.radiators = null; heatUse = null; state.floorPlan = null; planRead = 0; } })();
   refreshPlace();
 
   // While the Heating screen is open, look every minute.
