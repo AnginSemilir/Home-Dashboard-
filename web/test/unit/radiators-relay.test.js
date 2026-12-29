@@ -400,20 +400,20 @@ test('the boiler rule: on while any radiator heats, off when none does, never fl
   assert.match(boilerWords(state), /on for a few more minutes/);
   // …then goes off.
   ({ state, target } = decide([rad('Kitchen', false)], state, cfg0, t0 + 5 * 60e3));
-  assert.deepEqual([state.calling, target, state.since], [false, 16, t0 + 5 * 60e3]);
+  assert.deepEqual([state.calling, target, state.since], [false, 14, t0 + 5 * 60e3]);
   assert.equal(boilerWords(state), 'Boiler off: no radiator needs heat.');
   // A room wants heat a minute later: it waits out its 4-minute rest.
   ({ state, target } = decide([rad('Hall', true)], state, cfg0, t0 + 6 * 60e3));
-  assert.deepEqual([state.calling, target], [false, 16]);
+  assert.deepEqual([state.calling, target], [false, 14]);
   assert.match(boilerWords(state), /Boiler off: Hall wants heat, so it starts in a few minutes/);
   ({ state, target } = decide([rad('Hall', true), rad('Kitchen', true)], state, cfg0, t0 + 9 * 60e3));
   assert.deepEqual([state.calling, target], [true, 25]);
   assert.equal(boilerWords(state), 'Boiler on: Hall and Kitchen are heating.');
 
   // An offline radiator never starts it; with BOILER_CALLERS, only the rooms named do.
-  assert.equal(decide([rad('Kitchen', true, false), rad('Hall', false)], { enabled: true }, cfg0).target, 16);
+  assert.equal(decide([rad('Kitchen', true, false), rad('Hall', false)], { enabled: true }, cfg0).target, 14);
   const only = boilerConfig({ BOILER_CALLERS: 'Living room, kitchen' });
-  assert.equal(decide([rad('Hall', true), rad('Kitchen', false)], { enabled: true }, only).target, 16);
+  assert.equal(decide([rad('Hall', true), rad('Kitchen', false)], { enabled: true }, only).target, 14);
   assert.equal(decide([rad('Kitchen', true)], { enabled: true }, only).target, 25);
   // Turned off: it does nothing.
   assert.equal(decide([rad('Kitchen', true)], { enabled: false }, cfg0).target, null);
@@ -433,7 +433,7 @@ test('the boiler rule when the radiators can\'t be read: as it was, then after 1
 });
 
 test('the boiler rule\'s settings: the worker\'s variables, within sensible bounds', () => {
-  assert.deepEqual([cfg0.onC, cfg0.offC, cfg0.fallbackC, cfg0.callers], [25, 16, 18, []]);
+  assert.deepEqual([cfg0.onC, cfg0.offC, cfg0.fallbackC, cfg0.callers], [25, 14, 18, []]);
   const c = boilerConfig({ BOILER_ON_C: '24', BOILER_OFF_C: '15.5', BOILER_FALLBACK_C: 'warm', BOILER_CALLERS: ' Lounge ,, Kitchen ' });
   assert.deepEqual([c.onC, c.offC, c.fallbackC, c.callers], [24, 15.5, 18, ['lounge', 'kitchen']]);
   assert.equal(boilerConfig({ BOILER_ON_C: '60' }).onC, BOILER.onC);
@@ -557,14 +557,14 @@ test('the trigger runs the rule every time: the Nest is changed only when it has
   kv.put = put;
 });
 
-test('the trigger: no radiator heating → down to 16°; eWeLink down for 15 minutes → a plain thermostat; Google sign-in gone → said', async () => {
+test('the trigger: no radiator heating → down to 14°; eWeLink down for 15 minutes → a plain thermostat; Google sign-in gone → said', async () => {
   googleEnv(); const nest = fakeNest({ heatC: 25 });
   await kv.put('ewelink', JSON.stringify(tokens()));
   await kv.put('google', JSON.stringify({ rt: 'g-rt-1' }));
   answers['/v2/device/thing'] = () => ({ error: 0, msg: '', data: { thingList: things().map((t) => ({ ...t, itemData: { ...t.itemData, params: { ...t.itemData.params, workState: '0' } } })), total: 4 } });
   await kv.put('boiler', JSON.stringify({ enabled: true, calling: true, since: Date.now() - 10 * 60e3, demand: ['Kitchen'] }));
   await runTrigger();
-  assert.deepEqual(nest.sets.map((x) => x.params.heatCelsius), [16]);
+  assert.deepEqual(nest.sets.map((x) => x.params.heatCelsius), [14]);
   assert.equal(boilerState().calling, false);
 
   // eWeLink stops answering: the Nest stays as it is at first…
@@ -576,7 +576,7 @@ test('the trigger: no radiator heating → down to 16°; eWeLink down for 15 min
   // …and after 15 minutes it becomes a plain thermostat at 18°.
   await kv.put('boiler', JSON.stringify({ ...boilerState(), failSince: Date.now() - 16 * 60e3 }));
   await runTrigger();
-  assert.deepEqual(nest.sets.map((x) => x.params.heatCelsius), [16, 18]);
+  assert.deepEqual(nest.sets.map((x) => x.params.heatCelsius), [14, 18]);
   assert.equal(boilerState().fallback, true);
 
   // Google's sign-in revoked (once the saved access token has run out): nothing changes, and it says how to fix it.
@@ -631,7 +631,7 @@ test('every radiator offline (the Zigbee bridge is down), or none listed, is not
     assert.equal(d.target, 18);
   }
   // One still online: the rule goes on.
-  assert.equal(decide([...off, { name: 'Kitchen', online: true, heating: false }], st, cfg0, now).target, 16);
+  assert.equal(decide([...off, { name: 'Kitchen', online: true, heating: false }], st, cfg0, now).target, 14);
 });
 
 test('the rule says so when its timer has stopped, and records that it ran without writing every time', async () => {
@@ -1270,6 +1270,52 @@ test('the long history: saved every six hours by month, once each, and only what
   assert.deepEqual(addHistory('2026-12', JSON.parse(JSON.stringify(dec)), log, {}, from, slot), dec, 'saving the same hours again changes nothing');
 });
 
+test('what the Nest really did is kept too, even when no radiator asked', async () => {
+  const HALF = 1800e3, at = Date.parse('2026-12-27T03:00:00Z'), list = [{ id: 'k', name: 'Kitchen', online: true, heating: false, tempC: 16.5 }];
+  // Half an hour of nothing, then the Nest's own room gets cold and it fires for 40 minutes by itself.
+  let log = null;
+  for (let m = 0; m <= 120; m += 10) log = keepLog(log, list, false, at + m * 60e3, undefined, { firing: m >= 30 && m < 70, c: 15.7 });
+  assert.deepEqual(log.trace.f.slice(-5, -1), [0, 30, 10, 0], 'minutes it really ran');
+  assert.deepEqual(log.trace.b.slice(-5, -1), [0, 0, 0, 0], 'minutes the radiators asked for');
+  assert.equal(log.days['2026-12-27'].boiler, 0, 'the rooms\' costs are still from what they asked for');
+  assert.equal(log.trace.n.at(-2), 157);
+  // The Nest can't be reached: what it did until then counts, and after that it's blank, not 0.
+  log = keepLog(log, list, false, at + 130 * 60e3, undefined, { firing: true, c: 15.7 });
+  log = keepLog(log, list, false, at + 140 * 60e3);
+  for (let m = 150; m <= 220; m += 10) log = keepLog(log, list, false, at + m * 60e3);
+  assert.deepEqual(log.trace.f.slice(-4), [10, null, null, null]);
+  assert.equal(log.trace.n.at(-1), null);
+  // A month begun before this was recorded carries on, blank until now.
+  const slot = Math.floor((at + 220 * 60e3) / HALF), from = Math.floor(at / HALF), old = { from: Date.parse('2026-12-01T00:00:00Z') / HALF, names: {}, t: {}, h: {}, b: [0, 0] };
+  const dec = addHistory('2026-12', old, log, {}, from, slot);
+  assert.equal(dec.f.length, dec.b.length);
+  assert.deepEqual([dec.f[0], dec.f.at(from - dec.from + 1), dec.n.at(from - dec.from + 1)], [null, 30, 157]);
+});
+
+test('the trigger saves as soon as the Nest starts or stops firing by itself, and not otherwise', async () => {
+  googleEnv(); const nest = fakeNest({ heatC: 14, ambientC: 13.8 });
+  await kv.put('ewelink', JSON.stringify(tokens()));
+  await kv.put('google', JSON.stringify({ rt: 'g-rt-1', device: NEST }));
+  answers['/v2/device/thing'] = () => ({ error: 0, msg: '', data: { thingList: things().map((t) => ({ ...t, itemData: { ...t.itemData, params: { ...t.itemData.params, workState: '0' } } })), total: 4 } });
+  await kv.put('boiler', JSON.stringify({ enabled: true }));
+  await runTrigger();
+  const put = kv.put; let n = 0;
+  kv.put = async (k, ...a) => { if (k === 'boiler') n++; return put.call(kv, k, ...a); };
+  await runTrigger();
+  assert.equal(n, 0, 'nothing changed');
+  nest.hvac = 'HEATING';
+  await runTrigger();
+  assert.deepEqual([n, boilerState().log.fire, boilerState().log.boiler, boilerState().calling], [1, true, false, false]);
+  await runTrigger();
+  assert.equal(n, 1);
+  nest.hvac = 'OFF';
+  await runTrigger();
+  assert.deepEqual([n, boilerState().log.fire], [2, false]);
+  assert.equal(nest.sets.length, 0, 'the Nest is left where it is');
+  assert.equal(boilerState().log.trace.n.at(-1), 138);
+  kv.put = put;
+});
+
 test('the boiler rule saves the history itself, and Claude reads it with the weather and the meters', async () => {
   googleEnv(); fakeNest({ heatC: 16 });
   await kv.put('ewelink', JSON.stringify(tokens()));
@@ -1296,7 +1342,7 @@ test('the boiler rule saves the history itself, and Claude reads it with the wea
   };
   const text = (await callTool('get_heating_history', { days: 2 })).content[0].text, lines = text.split('\n');
   const head = lines.find((l) => l.startsWith('time_utc')).split(',');
-  assert.deepEqual(head.slice(0, 5), ['time_utc', 'outdoor_c', 'wind_kmh', 'sun_w_m2', 'boiler_min']);
+  assert.deepEqual(head.slice(0, 7), ['time_utc', 'outdoor_c', 'wind_kmh', 'sun_w_m2', 'boiler_min', 'boiler_fired_min', 'nest_c']);
   assert.ok(head.includes('Kitchen c') && head.includes('Kitchen heat_min'));
   assert.match(text, new RegExp(`^${day(midnight - DAY)}T00:00,4\\.5,12,0,`, 'm'));
   assert.match(text, new RegExp(`^${day(midnight - DAY)},41\\.2,9\\.1$`, 'm'));

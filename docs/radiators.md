@@ -153,6 +153,7 @@ The panel's site updates by itself, but the relay is your own copy on Cloudflare
 
 **By hand instead:** open [relay/radiators-relay.js](../relay/radiators-relay.js), press **Copy raw file**, and in Cloudflare open the worker → **Edit code**, select everything, paste, then **Deploy**. The version is on the line that starts `const VERSION`.
 
+- **1.9.0** rests the Nest at 14° instead of 16°, so it doesn't fire the boiler by itself on a cold night with every valve shut. It also records when the Nest really ran the boiler, and its room's temperature.
 - **1.8.0** keeps the floor plan. Disconnect and reconnect the connector in Claude so it sees the new tools.
 - **1.7.0** adds temporary schedules: the relay keeps the usual one and puts it back on the day you choose.
 - **1.6.0** keeps a year of half-hourly room temperatures, which Claude can read (*get_heating_history*) to work out how well the house holds its heat.
@@ -163,7 +164,7 @@ The panel's site updates by itself, but the relay is your own copy on Cloudflare
 
 On its own, a radiator valve can only shut its radiator. It can't start the boiler, so a cold room waits until the Nest's room is cold too. The boiler rule fixes that with no wiring and nothing to buy:
 
-- **Every 2 minutes, the relay checks the radiators.** While any of them is heating, it sets your Nest to **25°**, so the Nest calls for heat and the boiler fires. Once none is, it sets the Nest back to **16°**.
+- **Every 2 minutes, the relay checks the radiators.** While any of them is heating, it sets your Nest to **25°**, so the Nest calls for heat and the boiler fires. Once none is, it sets the Nest back to **14°**.
 - **The boiler only runs when a room needs heat,** and every room with a valve can start it, not just the Nest's room.
 - **It doesn't flick on and off.** Once the boiler is on, it stays on for at least 4 minutes, and once it's off, it rests for at least 4.
 
@@ -203,7 +204,7 @@ It uses the Google sign-in you already made for the panel (docs/google.md).
 **Settings you can change**, as *Text* variables on the worker:
 
 - `BOILER_ON_C` (default 25)
-- `BOILER_OFF_C` (default 16): this also keeps the Nest's room at least that warm
+- `BOILER_OFF_C` (default 14): this also keeps the Nest's room at least that warm. Much higher, and on a cold night the Nest fires the boiler by itself, with every valve shut
 - `BOILER_FALLBACK_C` (default 18)
 - `BOILER_CALLERS`: only these radiators can start the boiler. Use their names, separated by commas, like `Living room, Kitchen`.
 - `HOME_TZ` (default `Europe/London`): your time zone, for each day's heating minutes
@@ -211,9 +212,9 @@ It uses the Google sign-in you already made for the panel (docs/google.md).
 ### What happens when something goes wrong
 
 - **eWeLink can't be read, or every radiator is offline** (the Zigbee bridge is down): the boiler stays as it was for now. After 15 minutes, the Nest becomes a plain thermostat at 18° (`BOILER_FALLBACK_C`) until the radiators are back.
-- **Google or the Nest can't be reached:** the Nest keeps the last temperature it was set to (25° or 16°). The setup page says what's wrong.
+- **Google or the Nest can't be reached:** the Nest keeps the last temperature it was set to (25° or 14°). The setup page says what's wrong.
 - **The timer stops running:** after 30 minutes, the panel, Claude and the setup page say so. The Nest keeps its last temperature.
-- **Your home internet goes down:** the Nest keeps its last temperature (25° or 16°) and can't be changed until it's back, except by hand on the Nest itself. The radiators keep following their own schedules.
+- **Your home internet goes down:** the Nest keeps its last temperature (25° or 14°) and can't be changed until it's back, except by hand on the Nest itself. The radiators keep following their own schedules.
 - **The Nest is set to Off** (for the summer) **or Eco:** the rule leaves it alone.
 - **Someone changes the Nest by hand:** the rule puts it back within 2 minutes. Change the radiators instead.
 - **To stop using it:** setup page → **Turn the boiler rule off**. The Nest goes back to 18° as a plain thermostat. Then give it its schedule back.

@@ -839,7 +839,7 @@ export function renderTiles(r, st, s, now, tz = DEFAULT_TZ, bright = null, fuse 
   setDot(r.tIndoor.dot, rads ? (nest || s.google.thermostatId ? worst(st.status.thermostat, st.status.radiators) : st.status.radiators) : st.status.thermostat);
   r.tIndoor.label.textContent = !nest && rads ? 'Radiators' : 'Indoor';
   const radsOn = (x) => (x.heating ? `${x.heating}/${x.total} rads on` : `${x.total} rad${x.total === 1 ? '' : 's'} idle`);
-  // When the radiators run the boiler through the Nest, the Nest's target is just a switch (25° or 16°): not shown.
+  // When the radiators run the boiler through the Nest, the Nest's target is just a switch (25° or 14°): not shown.
   const ruled = !!(rads && st.radiators?.boiler?.enabled);
   if (nest) {
     r.tIndoor.value.replaceChildren(`${t.tempC.toFixed(1)}°`, t.setpointC != null && !ruled ? h('small', {}, `→ ${round1(t.setpointC)}°`) : '');

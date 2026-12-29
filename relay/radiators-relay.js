@@ -26,7 +26,7 @@
 // To let the radiators run the boiler through your Nest, also these Secrets (docs/radiators.md, "The boiler"):
 //     GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET   the panel's Google OAuth client (docs/google.md)
 //     NEST_PROJECT_ID                          the panel's Device Access project ID
-//   and, if you like, these Text variables: BOILER_ON_C (default 25), BOILER_OFF_C (16), BOILER_FALLBACK_C (18),
+//   and, if you like, these Text variables: BOILER_ON_C (default 25), BOILER_OFF_C (14), BOILER_FALLBACK_C (18),
 //     BOILER_CALLERS (radiator names, with commas, allowed to start the boiler; default: all of them), and
 //     HOME_TZ (your time zone, for the daily figures; default Europe/London).
 
@@ -44,7 +44,7 @@ const LIST_FRESH = 30e3; // reuse eWeLink's answer for 30 s: the free app allows
 const GAP = 600; // ms between calls when changing several radiators (eWeLink asks for 500 ms or more)
 const STATE_LIFE = 15 * 60e3; // how long a Connect eWeLink link stays valid
 const MIN_C = 4, MAX_C = 35; // (not exported: Cloudflare only takes functions and objects)
-const VERSION = '1.8.0';
+const VERSION = '1.9.0';
 const TIMEOUT = 15e3; // give up on eWeLink or Google after this long, rather than hang
 const HEARTBEAT = 10 * 60e3; // save that the boiler rule ran at least this often (144 KV writes a day, of 1,000)
 const BOOST_MIN = 5, BOOST_MAX = 90 * 24 * 60; // minutes a boost can last
@@ -65,7 +65,8 @@ const GOOGLE_TOKEN = 'https://oauth2.googleapis.com/token';
 const SCOPE_SDM = 'https://www.googleapis.com/auth/sdm.service';
 export const BOILER = {
   onC: 25, // the Nest's target while a radiator wants heat: well above the room, so the Nest calls for heat
-  offC: 16, // …and while none does. The Nest still keeps its own room above this, so it's also the backup
+  offC: 14, // …and while none does. The Nest still keeps its own room above this, so it's also the backup; low enough that
+  // it doesn't fire the boiler by itself on a cold night, with every valve shut
   fallbackC: 18, // when the radiators can't be read for `fallbackAfter`, or the rule is turned off: a plain thermostat
   minOn: 4 * 60e3, // once on, the boiler stays on at least this long…
   minOff: 4 * 60e3, // …and once off, off this long, so it doesn't flick on and off
@@ -125,11 +126,13 @@ export function localDay(ms, tz = 'Europe/London') {
 /**
  * Bring the heating log up to `now`. `log`: { at, on: ids heating since then (valve open and boiler running), boiler,
  * days: { date: { boiler: minutes, rooms: { id: minutes } } }, trace: { slot, t: { id: [°C × 10] }, h: { id: [minutes] },
- * b: [boiler minutes] }, kept: the first half hour not yet in the long history }.
+ * b: [boiler minutes, as the rule asked], f: [minutes the Nest really ran it], n: [the Nest's own room, °C × 10] },
+ * fire: whether the Nest was running it (null: not known), kept: the first half hour not yet in the long history }.
+ * `nest`: { firing, c } as the Nest says now; left out when it wasn't asked.
  * It is saved whenever a room starts or stops (and every 10 minutes), so what was heating since `at` is known exactly
  * without a write every run. A gap longer than two missed saves (the trigger stopped) isn't counted as heating.
  */
-export function keepLog(log, list, calling, now = Date.now(), tz = 'Europe/London') {
+export function keepLog(log, list, calling, now = Date.now(), tz = 'Europe/London', nest = null) {
   const slotOf = (ms) => Math.floor(ms / HALF_HOUR);
   const old = log && typeof log === 'object' && log.at ? log : { at: now, on: [], boiler: false, days: {}, trace: null };
   const days = Object.fromEntries(Object.entries(old.days || {}).map(([k, d]) => [k, { boiler: d.boiler, rooms: { ...d.rooms } }]));
@@ -145,13 +148,18 @@ export function keepLog(log, list, calling, now = Date.now(), tz = 'Europe/Londo
   for (const id of Object.keys(old.trace?.h || {})) h[id] = along(old.trace.h[id], 0);
   const boil = along(old.trace?.b, null); // null: the rule wasn't running then
   boil[TRACE - 1] ??= 0;
+  // What the Nest did, whoever asked: it also fires by itself when its own room gets cold.
+  const fired = along(old.trace?.f, null), room = along(old.trace?.n, null);
+  if (nest?.firing != null) fired[TRACE - 1] ??= 0;
+  if (nest?.c != null) room[TRACE - 1] = Math.round(nest.c * 10);
   // What was heating since the last save, shared out over the half hours and days it covers.
-  if (now > old.at && now - old.at <= 2.2 * HEARTBEAT && (old.boiler || old.on.length)) {
+  if (now > old.at && now - old.at <= 2.2 * HEARTBEAT && (old.boiler || old.on.length || old.fire)) {
     for (let from = old.at; from < now;) {
       const to = Math.min(now, (slotOf(from) + 1) * HALF_HOUR);
       const min = (to - from) / 60e3, key = localDay(from, tz), i = TRACE - 1 - (slot - slotOf(from));
       const d = (days[key] ??= { boiler: 0, rooms: {} });
       if (old.boiler) { d.boiler += min; if (i >= 0) boil[i] = (boil[i] ?? 0) + min; }
+      if (old.fire && i >= 0) fired[i] = (fired[i] ?? 0) + min;
       for (const id of old.on) {
         d.rooms[id] = (d.rooms[id] || 0) + min;
         if (i >= 0) (h[id] ??= Array(TRACE).fill(0))[i] += min;
@@ -161,7 +169,7 @@ export function keepLog(log, list, calling, now = Date.now(), tz = 'Europe/Londo
   }
   const tidy = (x) => Math.round(x * 10) / 10;
   for (const d of Object.values(days)) { d.boiler = tidy(d.boiler); for (const id of Object.keys(d.rooms)) d.rooms[id] = tidy(d.rooms[id]); }
-  for (const row of [...Object.values(h), boil]) row.forEach((x, i) => { if (x != null) row[i] = tidy(x); });
+  for (const row of [...Object.values(h), boil, fired]) row.forEach((x, i) => { if (x != null) row[i] = tidy(x); });
   for (const r of list || []) {
     if (r.tempC == null || !r.online) continue;
     (t[r.id] ??= Array(TRACE).fill(null))[TRACE - 1] = Math.round(r.tempC * 10);
@@ -169,28 +177,30 @@ export function keepLog(log, list, calling, now = Date.now(), tz = 'Europe/Londo
   days[localDay(now, tz)] ??= { boiler: 0, rooms: {} };
   const keep = Object.keys(days).sort().slice(-LOG_DAYS);
   return {
-    at: now, boiler: !!calling,
+    at: now, boiler: !!calling, fire: nest?.firing ?? null,
     on: list ? (calling ? list.filter((r) => r.online && r.heating).map((r) => r.id).sort() : []) : (calling ? old.on : []),
     days: Object.fromEntries(keep.map((k) => [k, days[k]])),
-    trace: { slot, t, h, b: boil },
+    trace: { slot, t, h, b: boil, f: fired, n: room },
     ...(old.kept ? { kept: old.kept } : {}),
   };
 }
 
 // ---------- The long history: a KV value a month, history:2026-12 ----------
-// { from: its first half hour, names: { id: name }, t: { id: [°C × 10] }, h: { id: [minutes] }, b: [boiler minutes] }
+// { from: its first half hour, names: { id: name }, t: { id: [°C × 10] }, h: { id: [minutes] }, b: [boiler minutes], f, n: as in the log }
 const monthOf = (slot) => new Date(slot * HALF_HOUR).toISOString().slice(0, 7);
 const monthStart = (month) => Date.parse(`${month}-01T00:00:00Z`) / HALF_HOUR;
 
 /** Copy the log's half hours from `from` up to (not including) `to` into a month's history. */
 export function addHistory(month, old, log, names, from, to) {
   const start = monthStart(month), h = old?.from === start ? old : { from: start, names: {}, t: {}, h: {}, b: [] };
-  const { slot, t, h: heat, b } = log.trace;
+  const { slot, t, h: heat, b, f, n } = log.trace;
   const put = (row, s, v) => { while (row.length < s - start) row.push(null); row[s - start] = v; };
   Object.assign(h.names, names);
   for (let s = Math.max(from, start, slot - TRACE + 1); s < to && monthOf(s) === month; s++) {
     const i = TRACE - 1 - (slot - s);
     put(h.b, s, b?.[i] ?? null);
+    put((h.f ??= []), s, f?.[i] ?? null);
+    put((h.n ??= []), s, n?.[i] ?? null);
     for (const id of Object.keys(t)) { put((h.t[id] ??= []), s, t[id][i]); put((h.h[id] ??= []), s, b?.[i] == null ? null : heat[id]?.[i] ?? 0); }
   }
   return h;
@@ -1081,9 +1091,10 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
     };
   }
 
-  /** Point the Nest at `c` °C, if it isn't already and can be changed. Returns why not, or ''. */
-  async function setNest(env, c) {
+  /** Point the Nest at `c` °C, if it isn't already and can be changed. Returns why not, or ''. `seen` is told what the Nest was doing. */
+  async function setNest(env, c, seen = () => {}) {
     const t = await thermostat(env);
+    seen({ firing: t.hvac === 'UNKNOWN' ? null : t.hvac === 'HEATING', c: t.ambientC });
     if (t.mode !== 'HEAT') return `The Nest is ${t.mode === 'OFF' ? 'off' : `in ${t.mode.toLowerCase()} mode`}, so the boiler rule leaves it alone. Set it to Heat to let the radiators run the boiler.`;
     if (t.eco === 'MANUAL_ECO') return 'The Nest is in Eco, which blocks changes, so the boiler rule leaves it alone. Turn Eco off on the Nest (and Home/Away Assist\'s automatic Eco).';
     if (t.heatC == null || Math.abs(t.heatC - c) > 0.05) {
@@ -1105,12 +1116,13 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
     try { list = await radiators(env, { fresh: true }); } catch { /* treated as "can't read the radiators" */ }
     const { state, target } = decide(list, before, cfg);
     state.problem = '';
+    let nest = null;
     if (target != null) {
-      try { state.problem = await setNest(env, target); } catch (e) { state.problem = `Couldn't reach the Nest: ${e.message}`; }
+      try { state.problem = await setNest(env, target, (x) => { nest = x; }); } catch (e) { state.problem = `Couldn't reach the Nest: ${e.message}`; }
     }
     const now = Date.now();
-    const log = keepLog(before.log, list, state.calling, now, env.HOME_TZ || undefined);
-    const heats = JSON.stringify(log.on) !== JSON.stringify(before.log?.on || []);
+    const log = keepLog(before.log, list, state.calling, now, env.HOME_TZ || undefined, nest);
+    const heats = JSON.stringify([log.on, log.fire]) !== JSON.stringify([before.log?.on || [], before.log?.fire ?? null]);
     if (boilerKey(state) !== boilerKey(before) || heats || now - (before.ran || 0) >= HEARTBEAT) {
       // Turned off while this run was under way: leave it off.
       if (!(await loadBoiler(env)).enabled) return { ...state, enabled: false };
@@ -1136,7 +1148,7 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
   async function setBoiler(env, on) {
     const cfg = boilerConfig(env);
     const b = { ...(await loadBoiler(env)), enabled: on, calling: false, since: 0, failSince: 0, fallback: false, held: false, demand: [], problem: '', ran: 0 };
-    if (b.log) b.log = { ...b.log, on: [], boiler: false, at: Date.now() };
+    if (b.log) b.log = { ...b.log, on: [], boiler: false, fire: null, at: Date.now() };
     await env.TOKENS.put('boiler', JSON.stringify({ ...b, changed: Date.now() }));
     if (on) return boilerStep(env);
     try { b.problem = await setNest(env, cfg.fallbackC); } catch (e) { b.problem = `Couldn't reach the Nest: ${e.message}`; }
@@ -1228,10 +1240,10 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
     } else notes.push('No outdoor weather: the panel hasn\'t shared where it is yet.');
     const cell = (v, tenth) => (v == null ? '' : tenth ? v / 10 : v);
     const quoted = (s) => String(s).replace(/[",\n]/g, ' ').trim();
-    const rows = [['time_utc', 'outdoor_c', 'wind_kmh', 'sun_w_m2', 'boiler_min', ...ids.flatMap((id) => [`${quoted(names[id] || id)} c`, `${quoted(names[id] || id)} heat_min`])].join(',')];
+    const rows = [['time_utc', 'outdoor_c', 'wind_kmh', 'sun_w_m2', 'boiler_min', 'boiler_fired_min', 'nest_c', ...ids.flatMap((id) => [`${quoted(names[id] || id)} c`, `${quoted(names[id] || id)} heat_min`])].join(',')];
     for (let s = start; s < end; s++) {
       const m = months[monthOf(s)], i = s - monthStart(monthOf(s)), ms = s * HALF_HOUR;
-      rows.push([new Date(ms).toISOString().slice(0, 16), ...(out[ms] || ['', '', '']).map((x) => cell(x)), cell(m?.b?.[i]), ...ids.flatMap((id) => [cell(m?.t[id]?.[i], true), cell(m?.h[id]?.[i])])].join(','));
+      rows.push([new Date(ms).toISOString().slice(0, 16), ...(out[ms] || ['', '', '']).map((x) => cell(x)), cell(m?.b?.[i]), cell(m?.f?.[i]), cell(m?.n?.[i], true), ...ids.flatMap((id) => [cell(m?.t[id]?.[i], true), cell(m?.h[id]?.[i])])].join(','));
     }
     // Daily meter readings, if the panel shares them: [start, end, kWh, …]. A gas day of 0 hasn't been read yet.
     const tz = env.HOME_TZ || 'Europe/London', daily = {};
@@ -1241,7 +1253,7 @@ export function makeRelay({ fetch: rawFetch = (...a) => fetch(...a), gap = GAP }
     }
     const meter = Object.keys(daily).sort().map((d) => [d, cell(daily[d].gas), cell(daily[d].elec)].join(','));
     if (!meter.length) notes.push('No daily gas or electricity: the panel hasn\'t shared any yet.');
-    return ['Every half hour, UTC. Outdoor figures are hourly. heat_min: minutes that radiator was heating (valve open and boiler running). Blank: not recorded.',
+    return ['Every half hour, UTC. Outdoor figures are hourly. heat_min: minutes that radiator was heating (valve open and boiler running). boiler_min: minutes the radiators asked for the boiler. boiler_fired_min: minutes the Nest really ran it, which it also does by itself when its own room (nest_c) gets cold. Blank: not recorded.',
       ...notes, ...rows, ...(meter.length ? ['', 'day,gas_kwh,electricity_kwh', ...meter] : [])].join('\n');
   }
 
